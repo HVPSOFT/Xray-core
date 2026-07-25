@@ -3,7 +3,6 @@ package splithttp
 import (
 	"encoding/base64"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 
@@ -327,7 +326,10 @@ func (c *Config) FillPacketRequest(request *http.Request, sessionId string, seqS
 
 	if dataPlacement == PlacementBody || dataPlacement == PlacementAuto {
 		request.Header = c.GetRequestHeader()
-		request.Body = io.NopCloser(&buf.MultiBufferContainer{MultiBuffer: payload})
+		// not io.NopCloser: MultiBufferContainer.Close releases the payload back to the
+		// buffer pool, and net/http always closes the request body. Swallowing Close means
+		// a POST that fails part-way strands its whole payload — up to scMaxEachPostBytes.
+		request.Body = &buf.MultiBufferContainer{MultiBuffer: payload}
 		request.ContentLength = int64(payload.Len())
 	} else {
 		data := make([]byte, payload.Len())

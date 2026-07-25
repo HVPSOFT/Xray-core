@@ -11,8 +11,18 @@ import (
 	"github.com/xtls/xray-core/common/errors"
 )
 
+// drainGrace bounds how long an evicted-but-still-busy client is tracked. Its usage counter
+// should reach zero long before this; the deadline only stops a client whose counter never
+// settles from being retained forever.
+const drainGrace = 5 * time.Minute
+
 type XmuxConn interface {
 	IsClosed() bool
+	// CloseIdleConnections releases the underlying connections that have no request in
+	// flight. Evicting a client from the manager only drops the reference: the read loop
+	// of a live connection keeps the whole transport reachable, so without this the
+	// connection survives until its idle timeout fires minutes later.
+	CloseIdleConnections()
 }
 
 type XmuxClient struct {
@@ -21,6 +31,7 @@ type XmuxClient struct {
 	leftUsage    int32
 	LeftRequests atomic.Int32
 	UnreusableAt time.Time
+	drainUntil   time.Time
 }
 
 type XmuxManager struct {
@@ -29,6 +40,9 @@ type XmuxManager struct {
 	connections int32
 	newConnFunc func() XmuxConn
 	xmuxClients []*XmuxClient
+	// evicted clients that still had open usage when they were removed, kept only until
+	// their connections can be closed
+	draining []*XmuxClient
 }
 
 func NewXmuxManager(xmuxConfig XmuxConfig, newConnFunc func() XmuxConn) *XmuxManager {
@@ -38,6 +52,29 @@ func NewXmuxManager(xmuxConfig XmuxConfig, newConnFunc func() XmuxConn) *XmuxMan
 		connections: xmuxConfig.GetNormalizedMaxConnections().rand(),
 		newConnFunc: newConnFunc,
 		xmuxClients: make([]*XmuxClient, 0),
+	}
+}
+
+// evict retires a client. Idle connections go away immediately; a client that is still in
+// use is parked in draining so its connections are released once the last session ends.
+func (m *XmuxManager) evict(xmuxClient *XmuxClient) {
+	xmuxClient.XmuxConn.CloseIdleConnections()
+	if xmuxClient.OpenUsage.Load() > 0 && !xmuxClient.XmuxConn.IsClosed() {
+		xmuxClient.drainUntil = time.Now().Add(drainGrace)
+		m.draining = append(m.draining, xmuxClient)
+	}
+}
+
+func (m *XmuxManager) drain() { // when locking
+	for i := 0; i < len(m.draining); {
+		xmuxClient := m.draining[i]
+		xmuxClient.XmuxConn.CloseIdleConnections()
+		if xmuxClient.OpenUsage.Load() <= 0 || xmuxClient.XmuxConn.IsClosed() ||
+			time.Now().After(xmuxClient.drainUntil) {
+			m.draining = append(m.draining[:i], m.draining[i+1:]...)
+		} else {
+			i++
+		}
 	}
 }
 
@@ -61,6 +98,8 @@ func (m *XmuxManager) newXmuxClient() *XmuxClient {
 }
 
 func (m *XmuxManager) GetXmuxClient(ctx context.Context) *XmuxClient { // when locking
+	m.drain()
+
 	for i := 0; i < len(m.xmuxClients); {
 		xmuxClient := m.xmuxClients[i]
 		if xmuxClient.XmuxConn.IsClosed() ||
@@ -73,6 +112,7 @@ func (m *XmuxManager) GetXmuxClient(ctx context.Context) *XmuxClient { // when l
 				", LeftRequests = ", xmuxClient.LeftRequests.Load(),
 				", UnreusableAt = ", xmuxClient.UnreusableAt)
 			m.xmuxClients = append(m.xmuxClients[:i], m.xmuxClients[i+1:]...)
+			m.evict(xmuxClient)
 		} else {
 			i++
 		}
