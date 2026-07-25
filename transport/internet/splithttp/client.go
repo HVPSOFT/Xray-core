@@ -20,6 +20,9 @@ import (
 type DialerClient interface {
 	IsClosed() bool
 
+	// releases the underlying connections that have no request in flight
+	CloseIdleConnections()
+
 	// ctx, url, sessionId, body, uploadOnly
 	OpenStream(context.Context, string, string, io.Reader, bool) (io.ReadCloser, net.Addr, net.Addr, error)
 
@@ -40,6 +43,23 @@ type DefaultDialerClient struct {
 
 func (c *DefaultDialerClient) IsClosed() bool {
 	return c.closed
+}
+
+// CloseIdleConnections drops the transport's pooled connections that have no request in
+// flight. http.Client, http2.Transport and http3.Transport all leave connections currently
+// serving a request alone, so this is safe to call on a client that is still in use.
+func (c *DefaultDialerClient) CloseIdleConnections() {
+	c.client.CloseIdleConnections()
+	// the HTTP/1.1 upload path keeps its own raw connections outside the http.Client
+	for {
+		uploadConn := c.uploadRawPool.Get()
+		if uploadConn == nil {
+			return
+		}
+		if h1UploadConn, ok := uploadConn.(*H1Conn); ok {
+			h1UploadConn.Close()
+		}
+	}
 }
 
 func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessionId string, body io.Reader, uploadOnly bool) (wrc io.ReadCloser, remoteAddr, localAddr net.Addr, err error) {

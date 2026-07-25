@@ -439,26 +439,39 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 		errors.LogInfo(ctx, fmt.Sprintf("XHTTP is downloading from %s, mode %s, HTTP version %s, host %s", dest2, "stream-down", httpVersion2, requestURL2.Host))
 	}
 
+	// Exactly the clients whose OpenUsage this session incremented. The uplink one can be
+	// swapped mid-session by the packet-up uploader below, so it is tracked under a mutex
+	// instead of being captured by the closure: releasing the wrong client leaves the
+	// retired one pinned as busy forever, and with maxConcurrency=1 that forces a brand new
+	// HTTP client — and a brand new TLS connection — for every later dial.
+	var usageMutex sync.Mutex
+	var uplinkUsage, downlinkUsage *XmuxClient
+	usageReleased := false
+
 	if xmuxClient != nil {
 		xmuxClient.OpenUsage.Add(1)
+		uplinkUsage = xmuxClient
 	}
 	if xmuxClient2 != nil && xmuxClient2 != xmuxClient {
 		xmuxClient2.OpenUsage.Add(1)
+		downlinkUsage = xmuxClient2
 	}
-	var closed atomic.Int32
 
 	reader, writer := io.Pipe()
 	conn := splitConn{
 		writer: writer,
 		onClose: func() {
-			if closed.Add(1) > 1 {
+			usageMutex.Lock()
+			defer usageMutex.Unlock()
+			if usageReleased {
 				return
 			}
-			if xmuxClient != nil {
-				xmuxClient.OpenUsage.Add(-1)
+			usageReleased = true
+			if uplinkUsage != nil {
+				uplinkUsage.OpenUsage.Add(-1)
 			}
-			if xmuxClient2 != nil && xmuxClient2 != xmuxClient {
-				xmuxClient2.OpenUsage.Add(-1)
+			if downlinkUsage != nil {
+				downlinkUsage.OpenUsage.Add(-1)
 			}
 		},
 	}
@@ -471,6 +484,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 		}
 		conn.reader, conn.remoteAddr, conn.localAddr, err = httpClient.OpenStream(ctx, requestURL.String(), sessionId, reader, false)
 		if err != nil { // browser dialer only
+			conn.Close()
 			return nil, err
 		}
 		return stat.Connection(&conn), nil
@@ -480,6 +494,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 		}
 		conn.reader, conn.remoteAddr, conn.localAddr, err = httpClient2.OpenStream(ctx, requestURL2.String(), sessionId, nil, false)
 		if err != nil { // browser dialer only
+			conn.Close()
 			return nil, err
 		}
 	}
@@ -489,6 +504,9 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 		}
 		_, _, _, err = httpClient.OpenStream(ctx, requestURL.String(), sessionId, reader, true)
 		if err != nil { // browser dialer only
+			// the stream-down request above is already live; without this it is orphaned
+			// with its full HTTP/2 receive window still allocated
+			conn.Close()
 			return nil, err
 		}
 		return stat.Connection(&conn), nil
@@ -554,6 +572,19 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 				if xmuxClient != nil && (xmuxClient.LeftRequests.Add(-1) <= 0 ||
 					(xmuxClient.UnreusableAt != time.Time{} && lastWrite.After(xmuxClient.UnreusableAt))) {
 					httpClient, xmuxClient = getHTTPClient(ctx, dest, streamSettings)
+					// move this session's usage onto the replacement, so the manager stops
+					// counting the retired client as busy and starts counting the new one
+					usageMutex.Lock()
+					if !usageReleased {
+						if xmuxClient != nil {
+							xmuxClient.OpenUsage.Add(1)
+						}
+						if uplinkUsage != nil {
+							uplinkUsage.OpenUsage.Add(-1)
+						}
+						uplinkUsage = xmuxClient
+					}
+					usageMutex.Unlock()
 				}
 
 				go func() {
