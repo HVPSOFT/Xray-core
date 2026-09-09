@@ -127,6 +127,7 @@ func (h *Handler) processWireGuard(ctx context.Context, dialer internet.Dialer) 
 		ctx:      ctx,
 		dialer:   dialer,
 		reserved: h.conf.Reserved,
+		obf:      h.conf.Obfp != "",
 	}
 	defer func() {
 		if err != nil {
@@ -267,7 +268,13 @@ func (h *Handler) makeVirtualTun() (Tunnel, error) {
 	h.bind.dnsOption.IPv4Enable = h.hasIPv4
 	h.bind.dnsOption.IPv6Enable = h.hasIPv6
 
-	if err = t.BuildDevice(h.createIPCRequest(), h.bind); err != nil {
+	bind, err := wrapObfBind(h.bind, h.conf)
+	if err != nil {
+		_ = t.Close()
+		return nil, err
+	}
+
+	if err = t.BuildDevice(h.createIPCRequest(), bind); err != nil {
 		_ = t.Close()
 		return nil, err
 	}
