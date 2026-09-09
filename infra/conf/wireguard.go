@@ -59,6 +59,7 @@ type WireGuardConfig struct {
 	NumWorkers     int32                  `json:"workers"`
 	Reserved       []byte                 `json:"reserved"`
 	DomainStrategy string                 `json:"domainStrategy"`
+	Obfp           string                 `json:"obfp"`
 }
 
 func (c *WireGuardConfig) Build() (proto.Message, error) {
@@ -119,6 +120,11 @@ func (c *WireGuardConfig) Build() (proto.Message, error) {
 
 	config.IsClient = c.IsClient
 	config.NoKernelTun = c.NoKernelTun
+
+	if c.Obfp != "" && len(c.Reserved) != 0 {
+		return nil, errors.New(`"obfp" and "reserved" cannot be used together`)
+	}
+	config.Obfp = c.Obfp
 
 	return config, nil
 }

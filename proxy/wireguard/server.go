@@ -43,6 +43,7 @@ func NewServer(ctx context.Context, conf *DeviceConfig) (*Server, error) {
 
 	server := &Server{
 		bindServer: &netBindServer{
+			obf: conf.Obfp != "",
 			netBind: netBind{
 				dns: v.GetFeature(dns.ClientType()).(dns.Client),
 				dnsOption: dns.IPOption{
@@ -61,7 +62,13 @@ func NewServer(ctx context.Context, conf *DeviceConfig) (*Server, error) {
 		return nil, err
 	}
 
-	if err = tun.BuildDevice(createIPCRequest(conf), server.bindServer); err != nil {
+	bind, err := wrapObfBind(server.bindServer, conf)
+	if err != nil {
+		_ = tun.Close()
+		return nil, err
+	}
+
+	if err = tun.BuildDevice(createIPCRequest(conf), bind); err != nil {
 		_ = tun.Close()
 		return nil, err
 	}
@@ -103,7 +110,7 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 		for i, b := range mb {
 			buff := b.Bytes()
 
-			if b.Len() > 3 {
+			if b.Len() > 3 && !s.bindServer.obf {
 				buff[1] = 0
 				buff[2] = 0
 				buff[3] = 0

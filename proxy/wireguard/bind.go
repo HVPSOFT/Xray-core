@@ -119,6 +119,7 @@ type netBindClient struct {
 	ctx      context.Context
 	dialer   internet.Dialer
 	reserved []byte
+	obf      bool
 }
 
 func (bind *netBindClient) connectTo(endpoint *netEndpoint) error {
@@ -139,7 +140,7 @@ func (bind *netBindClient) connectTo(endpoint *netEndpoint) error {
 				return
 			}
 
-			if n > 3 {
+			if n > 3 && !bind.obf {
 				buff[1] = 0
 				buff[2] = 0
 				buff[3] = 0
@@ -189,6 +190,8 @@ func (bind *netBindClient) Send(buff [][]byte, endpoint conn.Endpoint) error {
 
 type netBindServer struct {
 	netBind
+
+	obf bool
 }
 
 func (bind *netBindServer) Send(buff [][]byte, endpoint conn.Endpoint) error {
