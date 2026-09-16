@@ -60,8 +60,8 @@ require (
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
 
-replace github.com/hvpdev/wgobfgo => ./wgobfgo
+replace github.com/hvpdev/wgobfgo => ../wgobfgo
 
-replace github.com/hvpdev/wgobfparams => ./wgobfparams
+replace github.com/hvpdev/wgobfparams => ../wgobfparams
 
-replace golang.zx2c4.com/wireguard => ./wgob
+replace golang.zx2c4.com/wireguard => ../wgob
