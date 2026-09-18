@@ -8,6 +8,7 @@ import (
 )
 
 type fakeRoundTripper struct {
+	closedAll  int
 	closedIdle int
 }
 
@@ -17,6 +18,10 @@ func (f *fakeRoundTripper) IsClosed() bool {
 
 func (f *fakeRoundTripper) CloseIdleConnections() {
 	f.closedIdle++
+}
+
+func (f *fakeRoundTripper) CloseAllConnections() {
+	f.closedAll++
 }
 
 func TestMaxConnections(t *testing.T) {

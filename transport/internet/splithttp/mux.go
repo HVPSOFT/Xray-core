@@ -23,6 +23,8 @@ type XmuxConn interface {
 	// of a live connection keeps the whole transport reachable, so without this the
 	// connection survives until its idle timeout fires minutes later.
 	CloseIdleConnections()
+	// CloseAllConnections closes the busy ones too. Only for tearing the client down.
+	CloseAllConnections()
 }
 
 type XmuxClient struct {
@@ -76,6 +78,19 @@ func (m *XmuxManager) drain() { // when locking
 			i++
 		}
 	}
+}
+
+// Close tears down every client, in use or draining, and forgets them. The manager must not
+// be used afterwards; CloseGlobalDialers drops it from the map before calling this.
+func (m *XmuxManager) Close() {
+	for _, xmuxClient := range m.xmuxClients {
+		xmuxClient.XmuxConn.CloseAllConnections()
+	}
+	for _, xmuxClient := range m.draining {
+		xmuxClient.XmuxConn.CloseAllConnections()
+	}
+	m.xmuxClients = nil
+	m.draining = nil
 }
 
 func (m *XmuxManager) newXmuxClient() *XmuxClient {

@@ -23,6 +23,9 @@ type DialerClient interface {
 	// releases the underlying connections that have no request in flight
 	CloseIdleConnections()
 
+	// closes every connection, busy or not; for tearing the client down
+	CloseAllConnections()
+
 	// ctx, url, sessionId, body, uploadOnly
 	OpenStream(context.Context, string, string, io.Reader, bool) (io.ReadCloser, net.Addr, net.Addr, error)
 
@@ -39,10 +42,71 @@ type DefaultDialerClient struct {
 	// pool of net.Conn, created using dialUploadConn
 	uploadRawPool  *sync.Pool
 	dialUploadConn func(ctxInner context.Context) (net.Conn, error)
+	// every TCP/TLS connection this client dialed and has not closed yet, so that
+	// CloseAllConnections can reach the ones the transport still considers busy
+	conns connTracker
 }
 
 func (c *DefaultDialerClient) IsClosed() bool {
 	return c.closed
+}
+
+// CloseAllConnections closes every connection this client dialed, busy or not. The
+// transport's read loops exit on the closed socket and every stream on them aborts, which
+// is what releases the goroutines and buffers a session holds; CloseIdleConnections cannot
+// reach a connection that still has a stream open, and a stream that never finishes keeps
+// its connection — and the whole transport — alive for good. Used when the core is torn
+// down: these clients live in a process-global map, not in the core instance.
+func (c *DefaultDialerClient) CloseAllConnections() {
+	c.CloseIdleConnections()
+	c.conns.closeAll()
+}
+
+// connTracker remembers the connections a client dialed. track wraps a connection so that
+// its Close also forgets it; closeAll closes whatever is still remembered.
+type connTracker struct {
+	mu    sync.Mutex
+	conns map[*trackedConn]struct{}
+}
+
+type trackedConn struct {
+	net.Conn
+	tracker *connTracker
+	once    sync.Once
+}
+
+func (t *connTracker) track(conn net.Conn) net.Conn {
+	tracked := &trackedConn{Conn: conn, tracker: t}
+	t.mu.Lock()
+	if t.conns == nil {
+		t.conns = make(map[*trackedConn]struct{})
+	}
+	t.conns[tracked] = struct{}{}
+	t.mu.Unlock()
+	return tracked
+}
+
+func (t *connTracker) closeAll() {
+	t.mu.Lock()
+	conns := make([]*trackedConn, 0, len(t.conns))
+	for conn := range t.conns {
+		conns = append(conns, conn)
+	}
+	t.mu.Unlock()
+	for _, conn := range conns {
+		conn.Close()
+	}
+}
+
+func (c *trackedConn) Close() error {
+	var err error
+	c.once.Do(func() {
+		c.tracker.mu.Lock()
+		delete(c.tracker.conns, c)
+		c.tracker.mu.Unlock()
+		err = c.Conn.Close()
+	})
+	return err
 }
 
 // CloseIdleConnections drops the transport's pooled connections that have no request in

@@ -399,6 +399,16 @@ func (w *udpWorker) handlePackets() {
 	}
 }
 
+// A source address the UDP inbound has not heard from for this long is forgotten, its
+// handler goroutine and dispatcher with it. Upstream keeps them for two minutes, checked
+// once a minute; on the phone each one is a tun2socks UDP session's relay socket, and the
+// feed apps open one per DNS query and per QUIC connection — 189 of them alive at once in
+// the 2026-09-18 23:29 goroutine summary against a 64-session cap on the tun2socks side.
+const (
+	udpConnIdleSeconds   = 30
+	udpConnCleanInterval = 10 * time.Second
+)
+
 func (w *udpWorker) clean() error {
 	nowSec := time.Now().Unix()
 	w.Lock()
@@ -409,7 +419,7 @@ func (w *udpWorker) clean() error {
 	}
 
 	for addr, conn := range w.activeConn {
-		if nowSec-atomic.LoadInt64(&conn.lastActivityTime) > 2*60 {
+		if nowSec-atomic.LoadInt64(&conn.lastActivityTime) > udpConnIdleSeconds {
 			if !conn.inactive {
 				conn.setInactive()
 				delete(w.activeConn, addr)
@@ -436,7 +446,7 @@ func (w *udpWorker) Start() error {
 	w.cone = w.ctx.Value("cone").(bool)
 
 	w.checker = &task.Periodic{
-		Interval: time.Minute,
+		Interval: udpConnCleanInterval,
 		Execute:  w.clean,
 	}
 

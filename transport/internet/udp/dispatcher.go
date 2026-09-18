@@ -18,6 +18,15 @@ import (
 	"github.com/xtls/xray-core/transport"
 )
 
+// LinkIdleTimeout is how long a UDP flow keeps its outbound link after its last packet.
+// Upstream uses a minute. On the phone every flow is an XHTTP stream with three goroutines
+// and a 64 KB scratch buffer, and a scrolling feed produces one flow per DNS query: at a
+// minute each, the 2026-09-18 23:29 goroutine summary had 100 UDP links and 117 upload
+// streams alive for 64 tunnel sessions, most of them finished DNS lookups. DNS is done in a
+// second; a flow that is silent for this long has nothing left to say, and one that speaks
+// again simply gets a new link.
+var LinkIdleTimeout = 20 * time.Second
+
 type ResponseCallback func(ctx context.Context, packet *udp.Packet)
 
 type connEntry struct {
@@ -99,7 +108,7 @@ func (v *Dispatcher) getInboundRay(ctx context.Context, dest net.Destination) (*
 		cancel: cancel,
 	}
 
-	entry.timer = signal.CancelAfterInactivity(ctx, entry.terminate, time.Minute)
+	entry.timer = signal.CancelAfterInactivity(ctx, entry.terminate, LinkIdleTimeout)
 	v.conn = entry
 	go handleInput(ctx, entry, dest, v.callback, v.callClose)
 	return entry, nil

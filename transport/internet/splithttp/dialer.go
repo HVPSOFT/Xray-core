@@ -115,37 +115,16 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
 
 	transportConfig := streamSettings.ProtocolSettings.(*Config)
 
+	// Filled in below; the dial closure registers every connection it hands out so that
+	// CloseAllConnections can find them.
+	client := &DefaultDialerClient{}
+
 	dialContext := func(ctxInner context.Context) (net.Conn, error) {
-		conn, err := internet.DialSystem(ctxInner, dest, streamSettings.SocketSettings)
+		conn, err := dialRaw(ctxInner, dest, streamSettings, tlsConfig, gotlsConfig, realityConfig)
 		if err != nil {
 			return nil, err
 		}
-
-		if streamSettings.TcpmaskManager != nil {
-			newConn, err := streamSettings.TcpmaskManager.WrapConnClient(conn)
-			if err != nil {
-				conn.Close()
-				return nil, errors.New("mask err").Base(err)
-			}
-			conn = newConn
-		}
-
-		if realityConfig != nil {
-			return reality.UClient(conn, realityConfig, ctxInner, dest)
-		}
-
-		if gotlsConfig != nil {
-			if fingerprint := tls.GetFingerprint(tlsConfig.Fingerprint); fingerprint != nil {
-				conn = tls.UClient(conn, gotlsConfig, fingerprint)
-				if err := conn.(*tls.UConn).HandshakeContext(ctxInner); err != nil {
-					return nil, err
-				}
-			} else {
-				conn = tls.Client(conn, gotlsConfig)
-			}
-		}
-
-		return conn, nil
+		return client.conns.track(conn), nil
 	}
 
 	var keepAlivePeriod time.Duration
@@ -328,7 +307,7 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
 		}
 	}
 
-	client := &DefaultDialerClient{
+	*client = DefaultDialerClient{
 		transportConfig: transportConfig,
 		client: &http.Client{
 			Transport: transport,
@@ -339,6 +318,60 @@ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStrea
 	}
 
 	return client
+}
+
+// dialRaw opens the TCP connection to dest and wraps it in the configured mask, REALITY or
+// TLS layer. It is the part of the dial that does not depend on the client.
+func dialRaw(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig,
+	tlsConfig *tls.Config, gotlsConfig *gotls.Config, realityConfig *reality.Config) (net.Conn, error) {
+	conn, err := internet.DialSystem(ctx, dest, streamSettings.SocketSettings)
+	if err != nil {
+		return nil, err
+	}
+
+	if streamSettings.TcpmaskManager != nil {
+		newConn, err := streamSettings.TcpmaskManager.WrapConnClient(conn)
+		if err != nil {
+			conn.Close()
+			return nil, errors.New("mask err").Base(err)
+		}
+		conn = newConn
+	}
+
+	if realityConfig != nil {
+		return reality.UClient(conn, realityConfig, ctx, dest)
+	}
+
+	if gotlsConfig != nil {
+		if fingerprint := tls.GetFingerprint(tlsConfig.Fingerprint); fingerprint != nil {
+			conn = tls.UClient(conn, gotlsConfig, fingerprint)
+			if err := conn.(*tls.UConn).HandshakeContext(ctx); err != nil {
+				return nil, err
+			}
+		} else {
+			conn = tls.Client(conn, gotlsConfig)
+		}
+	}
+
+	return conn, nil
+}
+
+// CloseGlobalDialers closes every XHTTP client the process has built and forgets them, so
+// the next Dial starts from fresh connections. The clients live in globalDialerMap, which
+// belongs to the package and not to any core instance: closing the core cancels its links
+// but leaves the H2 connections, their read loops and whatever streams never finished
+// running until their own idle timeouts — on a phone that means a core restart that is
+// supposed to drop everything drops nothing (1.7.7(58) export, 2026-09-18 23:10: "core
+// restarted, Go now at 38.2 MB (live heap 19.1 MB)", the same as before it).
+func CloseGlobalDialers() {
+	globalDialerAccess.Lock()
+	managers := globalDialerMap
+	globalDialerMap = nil
+	globalDialerAccess.Unlock()
+
+	for _, manager := range managers {
+		manager.Close()
+	}
 }
 
 func init() {
