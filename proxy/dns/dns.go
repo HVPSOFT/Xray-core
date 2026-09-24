@@ -344,6 +344,9 @@ func (h *Handler) handleIPQuery(id uint16, qType dnsmessage.Type, domain string,
 	}
 }
 
+// rejectNonIPQuery answers "no such record" (NOERROR, empty) rather than upstream's REFUSED.
+// REFUSED reads as a failing server: iOS's resolver penalizes it and asks again elsewhere,
+// and iOS sends an HTTPS/65 query for every name — each a UDP flow of its own on the phone.
 func (h *Handler) rejectNonIPQuery(id uint16, qType dnsmessage.Type, domain string, writer dns_proto.MessageWriter) error {
 	domainT := strings.TrimSuffix(domain, ".")
 	if domainT == "" {
@@ -353,7 +356,7 @@ func (h *Handler) rejectNonIPQuery(id uint16, qType dnsmessage.Type, domain stri
 	rawBytes := b.Extend(buf.Size)
 	builder := dnsmessage.NewBuilder(rawBytes[:0], dnsmessage.Header{
 		ID:                 id,
-		RCode:              dnsmessage.RCodeRefused,
+		RCode:              dnsmessage.RCodeSuccess,
 		RecursionAvailable: true,
 		RecursionDesired:   true,
 		Response:           true,

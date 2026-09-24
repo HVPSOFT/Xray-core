@@ -380,15 +380,20 @@ func (w *udpWorker) callback(b *buf.Buffer, source net.Destination, originalDest
 			// conn not removed by checker TODO may be lock worker here is better
 			if !conn.inactive {
 				conn.setInactive()
-				w.removeConn(id)
+				w.removeConn(id, conn)
 			}
 		}()
 	}
 }
 
-func (w *udpWorker) removeConn(id connID) {
+// removeConn forgets conn, and only conn: once it is done, the next packet from the same
+// source registers a new one under the same id, and a relay that ends with its link (see
+// socks handleUDPPayload) makes that race routine rather than rare.
+func (w *udpWorker) removeConn(id connID, conn *udpConn) {
 	w.Lock()
-	delete(w.activeConn, id)
+	if w.activeConn[id] == conn {
+		delete(w.activeConn, id)
+	}
 	w.Unlock()
 }
 

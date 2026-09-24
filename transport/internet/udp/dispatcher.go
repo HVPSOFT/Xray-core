@@ -67,6 +67,12 @@ func NewDispatcher(dispatcher routing.Dispatcher, callback ResponseCallback) *Di
 	}
 }
 
+// OnLinkClosed makes the dispatcher call f whenever its outbound link ends — idle timeout,
+// the outbound finishing, a failed write. Set it before the first Dispatch.
+func (v *Dispatcher) OnLinkClosed(f func() error) {
+	v.callClose = f
+}
+
 func (v *Dispatcher) RemoveRay() {
 	v.Lock()
 	defer v.Unlock()

@@ -220,6 +220,12 @@ func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dis
 		udpMessage.Release()
 	})
 	defer udpServer.RemoveRay()
+	// The relay goes when its link does. Upstream keeps it for the inbound's own idle
+	// timeout (30 s here), a goroutine and a pipe per tun2socks UDP session — and on the
+	// phone that is one per DNS query: 238 relays against 224 finished lookups five seconds
+	// into a session (2026-09-23 21:34:54, 1466 goroutines, jetsam). A packet from the same
+	// source after this simply opens a new relay.
+	udpServer.OnLinkClosed(conn.Close)
 
 	inbound := session.InboundFromContext(ctx)
 	if inbound != nil && inbound.Source.IsValid() {

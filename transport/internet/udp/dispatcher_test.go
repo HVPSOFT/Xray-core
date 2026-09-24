@@ -88,3 +88,31 @@ func TestSameDestinationDispatching(t *testing.T) {
 		t.Error("msgCount: ", v)
 	}
 }
+
+func TestOnLinkClosed(t *testing.T) {
+	downlinkReader, downlinkWriter := pipe.New(pipe.WithSizeLimit(1024))
+	_, uplinkWriter := pipe.New(pipe.WithSizeLimit(1024))
+	td := &TestDispatcher{
+		OnDispatch: func(ctx context.Context, dest net.Destination) (*transport.Link, error) {
+			return &transport.Link{Reader: downlinkReader, Writer: uplinkWriter}, nil
+		},
+	}
+
+	closed := make(chan struct{})
+	dispatcher := NewDispatcher(td, func(context.Context, *udp.Packet) {})
+	dispatcher.OnLinkClosed(func() error {
+		close(closed)
+		return nil
+	})
+
+	b := buf.New()
+	b.WriteString("query")
+	dispatcher.Dispatch(context.Background(), net.UDPDestination(net.LocalHostIP, 53), b)
+	downlinkWriter.Close() // the outbound is done with the flow
+
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("OnLinkClosed hook not called when the link ended")
+	}
+}
