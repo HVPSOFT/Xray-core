@@ -1,6 +1,7 @@
 package socks
 
 import (
+	"context"
 	"encoding/binary"
 	"io"
 
@@ -44,6 +45,9 @@ type ServerSession struct {
 	address      net.Address
 	port         net.Port
 	localAddress net.Address
+	// bindUDP, if set, opens the UDP socket of a UDP ASSOCIATE and returns its port for the
+	// reply. On failure the reply names the inbound's shared port, as upstream does.
+	bindUDP func() (net.Port, error)
 }
 
 func (s *ServerSession) handshake4(cmd byte, reader io.Reader, writer io.Writer) (*protocol.RequestHeader, error) {
@@ -198,6 +202,13 @@ func (s *ServerSession) handshake5(nMethod byte, reader io.Reader, writer io.Wri
 		} else {
 			// Use conn.LocalAddr() IP as remote address in the response by default
 			responseAddress = s.localAddress
+			if s.bindUDP != nil {
+				if port, err := s.bindUDP(); err == nil {
+					responsePort = port
+				} else {
+					errors.LogInfoInner(context.Background(), err, "failed to bind a UDP socket for the association, using the shared port")
+				}
+			}
 		}
 	}
 	if err := writeSocks5Response(writer, statusSuccess, responseAddress, responsePort); err != nil {

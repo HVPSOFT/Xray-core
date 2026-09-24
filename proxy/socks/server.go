@@ -4,6 +4,7 @@ import (
 	"context"
 	goerrors "errors"
 	"io"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -112,11 +113,21 @@ func (s *Server) processTCP(ctx context.Context, conn stat.Connection, dispatche
 		return errors.New("inbound gateway not specified")
 	}
 
+	localIP := conn.LocalAddr().(*net.TCPAddr).IP
+	var association *net.UDPConn
 	svrSession := &ServerSession{
 		config:       s.config,
 		address:      inbound.Gateway.Address,
 		port:         inbound.Gateway.Port,
-		localAddress: net.IPAddress(conn.LocalAddr().(*net.TCPAddr).IP),
+		localAddress: net.IPAddress(localIP),
+		bindUDP: func() (net.Port, error) {
+			c, err := net.ListenUDP("udp", &net.UDPAddr{IP: localIP})
+			if err != nil {
+				return 0, err
+			}
+			association = c
+			return net.Port(c.LocalAddr().(*net.UDPAddr).Port), nil
+		},
 	}
 
 	// Firstbyte is for forwarded conn from SOCKS inbound
@@ -128,6 +139,9 @@ func (s *Server) processTCP(ctx context.Context, conn stat.Connection, dispatche
 	}
 	request, err := svrSession.Handshake(reader, conn)
 	if err != nil {
+		if association != nil {
+			association.Close()
+		}
 		if inbound.Source.IsValid() {
 			log.Record(&log.AccessMessage{
 				From:   inbound.Source,
@@ -173,6 +187,9 @@ func (s *Server) processTCP(ctx context.Context, conn stat.Connection, dispatche
 		if s.udpFilter != nil {
 			s.udpFilter.Add(conn.RemoteAddr())
 		}
+		if association != nil {
+			return s.handleAssociation(ctx, conn, association, dispatcher)
+		}
 		return s.handleUDP(conn)
 	}
 
@@ -183,6 +200,61 @@ func (*Server) handleUDP(c io.Reader) error {
 	// The TCP connection closes after this method returns. We need to wait until
 	// the client closes it.
 	return common.Error2(io.Copy(buf.DiscardBytes, c))
+}
+
+// handleAssociation relays a UDP ASSOCIATE on a socket of its own for exactly as long as the
+// TCP connection that asked for it — plain SOCKS5, and what ties xray's side of a UDP flow to
+// the tun2socks session. Upstream relays every association through the inbound's shared port,
+// where a flow is keyed by its source address and lives on its own timers: hev-socks5-tunnel
+// caps itself at 64 sessions and recycles the oldest, but the relays, links and dns handlers
+// behind the sessions it had closed stayed — 56 control connections against 238 relays and
+// 224 DNS flows five seconds into a session (2026-09-23 21:34:54, 1466 goroutines, jetsam).
+//
+// Either side ends it. The client closing the TCP connection closes the socket, which ends the
+// relay and its link. The link ending first (the dns outbound goes 8 s after its last query)
+// closes the socket through OnLinkClosed, processTCP returns, the TCP connection is closed,
+// and hev, which watches it, drops its session: the next query opens a new association.
+func (s *Server) handleAssociation(ctx context.Context, tcp stat.Connection, udpConn *net.UDPConn, dispatcher routing.Dispatcher) error {
+	relay := &associationConn{UDPConn: udpConn, client: tcp.RemoteAddr()}
+	go func() {
+		s.handleUDP(tcp)
+		relay.Close()
+	}()
+	err := s.handleUDPPayload(ctx, relay, dispatcher)
+	relay.Close()
+	return err
+}
+
+// associationConn is an association's UDP socket as a connection: datagrams from the client in,
+// replies back to wherever the last one came from.
+type associationConn struct {
+	*net.UDPConn
+	client net.Addr
+	peer   atomic.Pointer[net.UDPAddr]
+}
+
+func (c *associationConn) Read(b []byte) (int, error) {
+	n, addr, err := c.ReadFromUDP(b)
+	if addr != nil {
+		c.peer.Store(addr)
+	}
+	return n, err
+}
+
+func (c *associationConn) Write(b []byte) (int, error) {
+	peer := c.peer.Load()
+	if peer == nil {
+		return 0, errors.New("no datagram from the client yet")
+	}
+	return c.WriteToUDP(b, peer)
+}
+
+// RemoteAddr is the client: its UDP address once it has sent something, its TCP one before.
+func (c *associationConn) RemoteAddr() net.Addr {
+	if peer := c.peer.Load(); peer != nil {
+		return peer
+	}
+	return c.client
 }
 
 func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dispatcher routing.Dispatcher) error {
