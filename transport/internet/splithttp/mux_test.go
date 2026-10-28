@@ -7,21 +7,10 @@ import (
 	. "github.com/xtls/xray-core/transport/internet/splithttp"
 )
 
-type fakeRoundTripper struct {
-	closedAll  int
-	closedIdle int
-}
+type fakeRoundTripper struct{}
 
 func (f *fakeRoundTripper) IsClosed() bool {
 	return false
-}
-
-func (f *fakeRoundTripper) CloseIdleConnections() {
-	f.closedIdle++
-}
-
-func (f *fakeRoundTripper) CloseAllConnections() {
-	f.closedAll++
 }
 
 func TestMaxConnections(t *testing.T) {
@@ -74,73 +63,12 @@ func TestMaxConcurrency(t *testing.T) {
 	xmuxClients := make(map[interface{}]struct{})
 	for i := 0; i < 64; i++ {
 		xmuxClient := xmuxManager.GetXmuxClient(context.Background())
-		xmuxClient.OpenUsage.Add(1)
+		xmuxClient.AddRunning()
 		xmuxClients[xmuxClient] = struct{}{}
 	}
 
 	if len(xmuxClients) != 32 {
 		t.Error("did not get 32 distinct clients, got ", len(xmuxClients))
-	}
-}
-
-func TestEvictionClosesIdleConnections(t *testing.T) {
-	xmuxConfig := XmuxConfig{
-		MaxConcurrency:   &RangeConfig{From: 1, To: 1},
-		HMaxRequestTimes: &RangeConfig{From: 1, To: 1},
-	}
-
-	conns := make([]*fakeRoundTripper, 0)
-	xmuxManager := NewXmuxManager(xmuxConfig, func() XmuxConn {
-		conn := &fakeRoundTripper{}
-		conns = append(conns, conn)
-		return conn
-	})
-
-	// spend each client's single request, then dial again so the manager evicts it
-	first := xmuxManager.GetXmuxClient(context.Background())
-	first.LeftRequests.Add(-1)
-	xmuxManager.GetXmuxClient(context.Background())
-
-	if len(conns) != 2 {
-		t.Fatal("expected a replacement client, got ", len(conns))
-	}
-	if conns[0].closedIdle == 0 {
-		t.Error("evicted client was dropped without closing its connections")
-	}
-}
-
-func TestEvictionDefersCloseWhileInUse(t *testing.T) {
-	xmuxConfig := XmuxConfig{
-		MaxConcurrency:   &RangeConfig{From: 1, To: 1},
-		HMaxRequestTimes: &RangeConfig{From: 1, To: 1},
-	}
-
-	conns := make([]*fakeRoundTripper, 0)
-	xmuxManager := NewXmuxManager(xmuxConfig, func() XmuxConn {
-		conn := &fakeRoundTripper{}
-		conns = append(conns, conn)
-		return conn
-	})
-
-	// a client that is still serving a session gets evicted, but has to keep being swept
-	// until that session ends
-	first := xmuxManager.GetXmuxClient(context.Background())
-	first.OpenUsage.Add(1)
-	first.LeftRequests.Add(-1)
-	xmuxManager.GetXmuxClient(context.Background())
-
-	closedWhileBusy := conns[0].closedIdle
-	xmuxManager.GetXmuxClient(context.Background())
-	if conns[0].closedIdle <= closedWhileBusy {
-		t.Error("busy evicted client was not swept again")
-	}
-
-	first.OpenUsage.Add(-1)
-	xmuxManager.GetXmuxClient(context.Background())
-	sweptAfterRelease := conns[0].closedIdle
-	xmuxManager.GetXmuxClient(context.Background())
-	if conns[0].closedIdle != sweptAfterRelease {
-		t.Error("released client is still being swept, it should have been dropped")
 	}
 }
 
@@ -154,11 +82,31 @@ func TestDefault(t *testing.T) {
 	xmuxClients := make(map[interface{}]struct{})
 	for i := 0; i < 64; i++ {
 		xmuxClient := xmuxManager.GetXmuxClient(context.Background())
-		xmuxClient.OpenUsage.Add(1)
+		xmuxClient.AddRunning()
 		xmuxClients[xmuxClient] = struct{}{}
 	}
 
 	if len(xmuxClients) != 1 {
 		t.Error("did not get 1 distinct clients, got ", len(xmuxClients))
+	}
+}
+
+func TestGetExistingXmuxClient(t *testing.T) {
+	xmuxConfig := XmuxConfig{
+		MaxConnections: &RangeConfig{From: 2, To: 2},
+	}
+
+	xmuxManager := NewXmuxManager(xmuxConfig, func() XmuxConn {
+		return &fakeRoundTripper{}
+	})
+
+	if xmuxManager.GetExistingXmuxClient(context.Background()) != nil {
+		t.Error("got a client without creating one")
+	}
+	xmuxClient := xmuxManager.GetXmuxClient(context.Background())
+	for i := 0; i < 4; i++ {
+		if xmuxManager.GetExistingXmuxClient(context.Background()) != xmuxClient {
+			t.Error("did not reuse the existing client")
+		}
 	}
 }

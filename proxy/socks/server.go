@@ -4,7 +4,7 @@ import (
 	"context"
 	goerrors "errors"
 	"io"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/xtls/xray-core/common"
@@ -30,7 +30,6 @@ type Server struct {
 	config        *ServerConfig
 	policyManager policy.Manager
 	cone          bool
-	udpFilter     *UDPFilter
 	httpServer    *http.Server
 }
 
@@ -47,7 +46,6 @@ func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
 	}
 	if config.AuthType == AuthType_PASSWORD {
 		httpConfig.Accounts = config.Accounts
-		s.udpFilter = new(UDPFilter) // We only use this when auth is enabled
 	}
 	s.httpServer, _ = http.NewServer(ctx, httpConfig)
 	return s, nil
@@ -61,11 +59,7 @@ func (s *Server) policy() policy.Session {
 
 // Network implements proxy.Inbound.
 func (s *Server) Network() []net.Network {
-	list := []net.Network{net.Network_TCP}
-	if s.config.UdpEnabled {
-		list = append(list, net.Network_UDP)
-	}
-	return list
+	return []net.Network{net.Network_TCP}
 }
 
 // Process implements proxy.Inbound.
@@ -95,8 +89,6 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 			return s.httpServer.ProcessWithFirstbyte(ctx, network, conn, dispatcher, firstbyte...)
 		}
 		return s.processTCP(ctx, conn, dispatcher, firstbyte)
-	case net.Network_UDP:
-		return s.handleUDPPayload(ctx, conn, dispatcher)
 	default:
 		return errors.New("unknown network: ", network)
 	}
@@ -113,21 +105,11 @@ func (s *Server) processTCP(ctx context.Context, conn stat.Connection, dispatche
 		return errors.New("inbound gateway not specified")
 	}
 
-	localIP := conn.LocalAddr().(*net.TCPAddr).IP
-	var association *net.UDPConn
 	svrSession := &ServerSession{
 		config:       s.config,
 		address:      inbound.Gateway.Address,
 		port:         inbound.Gateway.Port,
-		localAddress: net.IPAddress(localIP),
-		bindUDP: func() (net.Port, error) {
-			c, err := net.ListenUDP("udp", &net.UDPAddr{IP: localIP})
-			if err != nil {
-				return 0, err
-			}
-			association = c
-			return net.Port(c.LocalAddr().(*net.UDPAddr).Port), nil
-		},
+		localAddress: net.IPAddress(conn.LocalAddr().(*net.TCPAddr).IP),
 	}
 
 	// Firstbyte is for forwarded conn from SOCKS inbound
@@ -137,11 +119,9 @@ func (s *Server) processTCP(ctx context.Context, conn stat.Connection, dispatche
 		Reader: buf.NewReader(conn),
 		Buffer: buf.MultiBuffer{buf.FromBytes(firstbyte)},
 	}
-	request, err := svrSession.Handshake(reader, conn)
+	request, tempUDPConn, err := svrSession.Handshake(reader, conn)
+	defer common.CloseIfExists(tempUDPConn)
 	if err != nil {
-		if association != nil {
-			association.Close()
-		}
 		if inbound.Source.IsValid() {
 			log.Record(&log.AccessMessage{
 				From:   inbound.Source,
@@ -174,9 +154,11 @@ func (s *Server) processTCP(ctx context.Context, conn stat.Connection, dispatche
 		if inbound.CanSpliceCopy == 2 {
 			inbound.CanSpliceCopy = 1
 		}
-		if err := dispatcher.DispatchLink(ctx, dest, &transport.Link{
-			Reader: reader,
-			Writer: buf.NewWriter(conn)},
+		if err := dispatcher.DispatchLink(
+			ctx, dest, &transport.Link{
+				Reader: reader,
+				Writer: buf.NewWriter(conn),
+			},
 		); err != nil {
 			return errors.New("failed to dispatch request").Base(err)
 		}
@@ -184,84 +166,33 @@ func (s *Server) processTCP(ctx context.Context, conn stat.Connection, dispatche
 	}
 
 	if request.Command == protocol.RequestCommandUDP {
-		if s.udpFilter != nil {
-			s.udpFilter.Add(conn.RemoteAddr())
+		if tempUDPConn == nil {
+			return errors.New("UDP associate with listen port failed")
 		}
-		if association != nil {
-			return s.handleAssociation(ctx, conn, association, dispatcher)
+		tempUDPConn.SetTimeout(plcy.Timeouts.ConnectionIdle)
+		var udpConn stat.Connection = tempUDPConn
+		if counters, ok := conn.(*stat.CounterConnection); ok {
+			udpConn = &stat.CounterConnection{
+				Connection:   tempUDPConn,
+				ReadCounter:  counters.ReadCounter,
+				WriteCounter: counters.WriteCounter,
+			}
 		}
-		return s.handleUDP(conn)
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- s.handleUDPPayload(ctx, udpConn, dispatcher)
+		}()
+		// Associated TCP keeps the UDP alive
+		// Close UDP if TCP connection is closed
+		// Or Close TCP if UDP is idle timeout
+		io.Copy(buf.DiscardBytes, conn)
+		tempUDPConn.Close()
+		return <-errCh
 	}
-
 	return nil
 }
 
-func (*Server) handleUDP(c io.Reader) error {
-	// The TCP connection closes after this method returns. We need to wait until
-	// the client closes it.
-	return common.Error2(io.Copy(buf.DiscardBytes, c))
-}
-
-// handleAssociation relays a UDP ASSOCIATE on a socket of its own for exactly as long as the
-// TCP connection that asked for it — plain SOCKS5, and what ties xray's side of a UDP flow to
-// the tun2socks session. Upstream relays every association through the inbound's shared port,
-// where a flow is keyed by its source address and lives on its own timers: hev-socks5-tunnel
-// caps itself at 64 sessions and recycles the oldest, but the relays, links and dns handlers
-// behind the sessions it had closed stayed — 56 control connections against 238 relays and
-// 224 DNS flows five seconds into a session (2026-09-23 21:34:54, 1466 goroutines, jetsam).
-//
-// Either side ends it. The client closing the TCP connection closes the socket, which ends the
-// relay and its link. The link ending first (the dns outbound goes 8 s after its last query)
-// closes the socket through OnLinkClosed, processTCP returns, the TCP connection is closed,
-// and hev, which watches it, drops its session: the next query opens a new association.
-func (s *Server) handleAssociation(ctx context.Context, tcp stat.Connection, udpConn *net.UDPConn, dispatcher routing.Dispatcher) error {
-	relay := &associationConn{UDPConn: udpConn, client: tcp.RemoteAddr()}
-	go func() {
-		s.handleUDP(tcp)
-		relay.Close()
-	}()
-	err := s.handleUDPPayload(ctx, relay, dispatcher)
-	relay.Close()
-	return err
-}
-
-// associationConn is an association's UDP socket as a connection: datagrams from the client in,
-// replies back to wherever the last one came from.
-type associationConn struct {
-	*net.UDPConn
-	client net.Addr
-	peer   atomic.Pointer[net.UDPAddr]
-}
-
-func (c *associationConn) Read(b []byte) (int, error) {
-	n, addr, err := c.ReadFromUDP(b)
-	if addr != nil {
-		c.peer.Store(addr)
-	}
-	return n, err
-}
-
-func (c *associationConn) Write(b []byte) (int, error) {
-	peer := c.peer.Load()
-	if peer == nil {
-		return 0, errors.New("no datagram from the client yet")
-	}
-	return c.WriteToUDP(b, peer)
-}
-
-// RemoteAddr is the client: its UDP address once it has sent something, its TCP one before.
-func (c *associationConn) RemoteAddr() net.Addr {
-	if peer := c.peer.Load(); peer != nil {
-		return peer
-	}
-	return c.client
-}
-
 func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dispatcher routing.Dispatcher) error {
-	if s.udpFilter != nil && !s.udpFilter.Check(conn.RemoteAddr()) {
-		errors.LogDebug(ctx, "Unauthorized UDP access from ", conn.RemoteAddr().String())
-		return nil
-	}
 	udpServer := udp.NewDispatcher(dispatcher, func(ctx context.Context, packet *udp_proto.Packet) {
 		payload := packet.Payload
 		errors.LogDebug(ctx, "writing back UDP response with ", payload.Len(), " bytes")
@@ -292,26 +223,35 @@ func (s *Server) handleUDPPayload(ctx context.Context, conn stat.Connection, dis
 		udpMessage.Release()
 	})
 	defer udpServer.RemoveRay()
-	// The relay goes when its link does. Upstream keeps it for the inbound's own idle
-	// timeout (30 s here), a goroutine and a pipe per tun2socks UDP session — and on the
-	// phone that is one per DNS query: 238 relays against 224 finished lookups five seconds
-	// into a session (2026-09-23 21:34:54, 1466 goroutines, jetsam). A packet from the same
-	// source after this simply opens a new relay.
+	// The relay goes when its link does: closing the association's socket closes its TCP
+	// connection too, and hev-socks5-tunnel, which watches it, drops its session. Upstream
+	// keeps the relay for the inbound's idle timeout (30 s here) — on the phone that is one
+	// per DNS query: 238 relays against 224 finished lookups five seconds into a session
+	// (2026-09-23 21:34:54, 1466 goroutines, jetsam). The next query opens a new association.
 	udpServer.OnLinkClosed(conn.Close)
 
 	inbound := session.InboundFromContext(ctx)
-	if inbound != nil && inbound.Source.IsValid() {
-		errors.LogInfo(ctx, "client UDP connection from ", inbound.Source)
-	}
 
 	var dest *net.Destination
 
 	reader := buf.NewPacketReader(conn)
+	var changeRemote sync.Once
 	for {
 		mpayload, err := reader.ReadMultiBuffer()
 		if err != nil {
 			return err
 		}
+		changeRemote.Do(func() {
+			if inbound != nil {
+				newInbound := *inbound
+				// change source to real remote UDP address
+				newInbound.Source = net.DestinationFromAddr(conn.RemoteAddr())
+				newInbound.Local = net.DestinationFromAddr(conn.LocalAddr())
+				inbound = &newInbound
+				ctx = session.ContextWithInbound(ctx, inbound)
+				errors.LogInfo(ctx, "client UDP connection from ", inbound.Source)
+			}
+		})
 
 		for _, payload := range mpayload {
 			request, err := DecodeUDPPacket(payload)
