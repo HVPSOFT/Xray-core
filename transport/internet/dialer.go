@@ -223,7 +223,26 @@ func checkAddressPortStrategy(ctx context.Context, dest net.Destination, sockopt
 }
 
 // DialSystem calls system dialer to create a network connection.
+// HitWave: a func set with WithSocketUpHook in ctx is called once the socket is up.
 func DialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig) (net.Conn, error) {
+	conn, err := dialSystem(ctx, dest, sockopt)
+	if err == nil {
+		if up, ok := ctx.Value(socketUpKey{}).(func()); ok {
+			up()
+		}
+	}
+	return conn, err
+}
+
+type socketUpKey struct{}
+
+// WithSocketUpHook (HitWave): f runs when a DialSystem under ctx has its socket
+// connected, i.e. before any TLS/REALITY/WS handshake on top of it.
+func WithSocketUpHook(ctx context.Context, f func()) context.Context {
+	return context.WithValue(ctx, socketUpKey{}, f)
+}
+
+func dialSystem(ctx context.Context, dest net.Destination, sockopt *SocketConfig) (net.Conn, error) {
 	var src net.Address
 	outbounds := session.OutboundsFromContext(ctx)
 	var outboundName string

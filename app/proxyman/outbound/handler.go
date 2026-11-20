@@ -272,7 +272,12 @@ func (h *Handler) Dial(ctx context.Context, dest net.Destination) (stat.Connecti
 		h.SetOutboundGateway(ctx, ob)
 	}
 
+	st := hwDialStart(h) // HitWave: hw_connstats.go
+	if st != nil {
+		ctx = internet.WithSocketUpHook(ctx, st.socketUp)
+	}
 	conn, err := internet.Dial(ctx, dest, h.streamSettings)
+	conn = hwDialEnd(st, conn, err)
 	conn = h.getStatCouterConnection(conn)
 	return conn, err
 }
