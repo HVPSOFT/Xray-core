@@ -12,6 +12,11 @@ package outbound
 // tx/rx are the bytes of those connections as the transport hands them to the
 // proxy protocol: after TLS/REALITY/WS handshakes that happen inside Dial, so
 // close to xray's statsOutbound uplink/downlink, without handshake overhead.
+//
+// The same counters are kept per server address ("eps"): a balancer config
+// (several outbounds, observatory picks by ping) dials every endpoint, its
+// probes included, and the attempt as a whole says nothing about which one is
+// dead from this network.
 
 import (
 	"context"
@@ -19,6 +24,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +32,7 @@ import (
 	"time"
 
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
@@ -36,53 +43,88 @@ type connStats struct {
 	firstOkMs int64
 	failKind  string
 	tx, rx    atomic.Int64
+	eps       map[string]*epStats // by server address, this attempt only
 }
 
-var hwStats = &connStats{start: time.Now(), firstOkMs: -1}
+// One server address: ok/fail/kind under connStats.mu.
+type epStats struct {
+	ok, fail int64
+	kind     string
+	rx       atomic.Int64
+}
+
+var hwStats = &connStats{start: time.Now(), firstOkMs: -1, eps: map[string]*epStats{}}
 
 // ResetConnStats starts a new attempt: counters to zero, time base to now.
+// Connections of the previous attempt keep their old epStats, so they no
+// longer count per endpoint.
 func ResetConnStats() {
 	hwStats.mu.Lock()
 	hwStats.start, hwStats.ok, hwStats.fail, hwStats.firstOkMs, hwStats.failKind = time.Now(), 0, 0, -1, ""
 	hwStats.tx.Store(0)
 	hwStats.rx.Store(0)
+	hwStats.eps = map[string]*epStats{}
 	hwStats.mu.Unlock()
 }
 
-// ConnStatsJSON: {"tx":..,"rx":..,"conn_ok_cnt":..,"conn_fail_cnt":..,"first_ok_ms":..,"fail_kind":".."}
+func (s *connStats) endpoint(addr string) *epStats {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.eps[addr]
+	if e == nil {
+		e = &epStats{}
+		s.eps[addr] = e
+	}
+	return e
+}
+
+// ConnStatsJSON: {"tx":..,"rx":..,"conn_ok_cnt":..,"conn_fail_cnt":..,"first_ok_ms":..,"fail_kind":"..",
+// "eps":[{"addr":"1.2.3.4","ok":..,"fail":..,"kind":"..","rx":..}, ...]} — eps sorted by address.
 func ConnStatsJSON() string {
 	hwStats.mu.Lock()
 	fail, kind := hwStats.fail, hwStats.failKind
-	hung := hungHandshakes(hwStats.start)
+	hung, hungByEp := hungHandshakes(hwStats.start)
 	if hung > 0 {
 		fail, kind = fail+hung, "tls"
 	}
+	eps := make([]map[string]any, 0, len(hwStats.eps))
+	for addr, e := range hwStats.eps {
+		f, k := e.fail, e.kind
+		if n := hungByEp[e]; n > 0 {
+			f, k = f+n, "tls"
+		}
+		eps = append(eps, map[string]any{"addr": addr, "ok": e.ok, "fail": f, "kind": k, "rx": e.rx.Load()})
+	}
+	sort.Slice(eps, func(i, j int) bool { return eps[i]["addr"].(string) < eps[j]["addr"].(string) })
 	m := map[string]any{
 		"tx": hwStats.tx.Load(), "rx": hwStats.rx.Load(),
 		"conn_ok_cnt": hwStats.ok, "conn_fail_cnt": fail,
-		"first_ok_ms": hwStats.firstOkMs, "fail_kind": kind,
+		"first_ok_ms": hwStats.firstOkMs, "fail_kind": kind, "eps": eps,
 	}
 	hwStats.mu.Unlock()
 	b, _ := json.Marshal(m)
 	return string(b)
 }
 
-func (s *connStats) okNow() {
+func (s *connStats) okNow(e *epStats) {
 	s.mu.Lock()
 	s.ok++
+	e.ok++
 	if s.firstOkMs < 0 {
 		s.firstOkMs = time.Since(s.start).Milliseconds()
 	}
 	s.mu.Unlock()
 }
 
-func (s *connStats) failNow(err error, kind string) {
+func (s *connStats) failNow(e *epStats, err error, kind string) {
 	if kind == "other" {
 		errors.LogWarning(context.Background(), "conn stats: unclassified dial/read error: ", err)
 	}
 	s.mu.Lock()
 	s.fail++
 	s.failKind = kind
+	e.fail++
+	e.kind = kind
 	s.mu.Unlock()
 }
 
@@ -136,6 +178,7 @@ func isProxyOutbound(h *Handler) bool {
 type dialState struct {
 	start time.Time
 	up    atomic.Bool // the TCP (or UDP) socket is connected
+	ep    *epStats    // the server address dialed
 }
 
 func (d *dialState) socketUp() { d.up.Store(true) }
@@ -145,12 +188,13 @@ var inflight = struct {
 	m map[*dialState]struct{}
 }{m: map[*dialState]struct{}{}}
 
-// hwDialStart registers a dial of a proxy outbound; nil for direct/blackhole/dns.
-func hwDialStart(h *Handler) *dialState {
+// hwDialStart registers a dial of a proxy outbound to dest (the server); nil
+// for direct/blackhole/dns.
+func hwDialStart(h *Handler, dest net.Destination) *dialState {
 	if !isProxyOutbound(h) {
 		return nil
 	}
-	d := &dialState{start: time.Now()}
+	d := &dialState{start: time.Now(), ep: hwStats.endpoint(dest.Address.String())}
 	inflight.Lock()
 	inflight.m[d] = struct{}{}
 	inflight.Unlock()
@@ -174,10 +218,10 @@ func hwDialEnd(d *dialState, conn stat.Connection, err error) stat.Connection {
 		if d.up.Load() {
 			kind = "tls"
 		}
-		hwStats.failNow(err, kind)
+		hwStats.failNow(d.ep, err, kind)
 		return conn
 	}
-	return &trackedConn{Connection: conn}
+	return &trackedConn{Connection: conn, ep: d.ep}
 }
 
 // A handshake that has been hanging this long on a connected socket counts as
@@ -185,20 +229,23 @@ func hwDialEnd(d *dialState, conn stat.Connection, err error) stat.Connection {
 // before start_result is due.
 const hungHandshake = 5 * time.Second
 
-func hungHandshakes(since time.Time) int64 {
+func hungHandshakes(since time.Time) (int64, map[*epStats]int64) {
 	inflight.Lock()
 	defer inflight.Unlock()
 	var n int64
+	byEp := map[*epStats]int64{}
 	for d := range inflight.m {
 		if d.up.Load() && !d.start.Before(since) && time.Since(d.start) > hungHandshake {
 			n++
+			byEp[d.ep]++
 		}
 	}
-	return n
+	return n, byEp
 }
 
 type trackedConn struct {
 	stat.Connection
+	ep    *epStats
 	state atomic.Int32 // 0 pending, 1 ok, 2 failed
 }
 
@@ -206,11 +253,12 @@ func (c *trackedConn) Read(b []byte) (int, error) {
 	n, err := c.Connection.Read(b)
 	if n > 0 {
 		hwStats.rx.Add(int64(n))
+		c.ep.rx.Add(int64(n))
 		if c.state.CompareAndSwap(0, 1) {
-			hwStats.okNow()
+			hwStats.okNow(c.ep)
 		}
 	} else if err != nil && c.state.CompareAndSwap(0, 2) {
-		hwStats.failNow(err, failKind(err))
+		hwStats.failNow(c.ep, err, failKind(err))
 	}
 	return n, err
 }
@@ -219,7 +267,7 @@ func (c *trackedConn) Write(b []byte) (int, error) {
 	n, err := c.Connection.Write(b)
 	hwStats.tx.Add(int64(n))
 	if err != nil && n == 0 && c.state.CompareAndSwap(0, 2) {
-		hwStats.failNow(err, failKind(err))
+		hwStats.failNow(c.ep, err, failKind(err))
 	}
 	return n, err
 }
