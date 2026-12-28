@@ -2,8 +2,15 @@ package burst
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/features/routing"
+	"github.com/xtls/xray-core/transport/internet/tagged"
 )
 
 func TestNewHealthPingIntervalClamp(t *testing.T) {
@@ -106,4 +113,52 @@ func TestAnyAlive(t *testing.T) {
 			t.Errorf("%s: anyAlive = %v, want %v", c.name, got, c.want)
 		}
 	}
+}
+
+// TestProbePutsResultsAsTheyArrive pins down the reaction time of a check: a tag
+// that answers must reach Results at once, even while another tag of the same
+// batch is still hanging until the timeout. The dialer is faked so the test does
+// not need a running core: "p-fast" goes to a local HTTP server, "p-slow" blocks.
+func TestProbePutsResultsAsTheyArrive(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(204)
+	}))
+	defer server.Close()
+
+	slow := make(chan struct{})
+	defer close(slow)
+
+	saved := tagged.Dialer
+	defer func() { tagged.Dialer = saved }()
+	tagged.Dialer = func(ctx context.Context, dispatcher routing.Dispatcher, dest net.Destination, tag string) (net.Conn, error) {
+		if tag == "p-slow" {
+			<-slow
+			return nil, errors.New("slow tag: no dial")
+		}
+		return net.Dial("tcp", dest.NetAddr())
+	}
+
+	h := NewHealthPing(context.Background(), nil, &HealthPingConfig{
+		Destination: server.URL + "/generate_204",
+		Interval:    int64(time.Hour),
+		Timeout:     int64(time.Second),
+		// No probeBatch: both tags are one batch, as in a config without it.
+	})
+	go h.Check([]string{"p-slow", "p-fast"})
+
+	deadline := time.Now().Add(400 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		h.access.Lock()
+		fast := h.Results["p-fast"]
+		slowSeen := h.Results["p-slow"] != nil
+		h.access.Unlock()
+		if fast != nil {
+			if slowSeen {
+				t.Error("p-slow reached Results before p-fast: results are not put as they arrive")
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Error("p-fast did not reach Results within 400ms: a hung tag held the whole batch back")
 }

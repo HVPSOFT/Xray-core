@@ -170,6 +170,10 @@ type rtt struct {
 // after the first batch that contains a live tag: the tags of the later batches
 // are neither probed nor reported, so they keep no status in the observation and
 // take no part in leastLoad's choice until a batch reaches them.
+//
+// Results are put as each probe answers, not when the batch is over: a tag that
+// replies quickly becomes selectable at once even if another tag of its batch
+// hangs until the timeout.
 func (h *HealthPing) doCheck(tags []string, duration time.Duration, rounds int) {
 	if len(tags)*rounds == 0 {
 		return
@@ -183,12 +187,6 @@ func (h *HealthPing) doCheck(tags []string, duration time.Duration, rounds int) 
 			batchDelay = 0
 		}
 		results := h.probeTags(batch, batchDelay, rounds)
-		for _, r := range results {
-			if r.value > 0 {
-				// should not put results when network is down
-				h.PutResult(r.handler, r.value)
-			}
-		}
 		if h.Settings.Lazy && anyAlive(results) {
 			return
 		}
@@ -223,8 +221,10 @@ func anyAlive(results []*rtt) bool {
 	return false
 }
 
-// probeTags runs 'rounds' checks of each tag in tags, staggered over 'duration',
-// and returns one result per check once all of them have been measured.
+// probeTags runs 'rounds' checks of each tag in tags, staggered over 'duration'.
+// It puts every result into the observation as soon as that probe answers — so a
+// fast tag becomes selectable without waiting for a hung one — and returns all
+// results of the batch once the last probe is done.
 func (h *HealthPing) probeTags(tags []string, duration time.Duration, rounds int) []*rtt {
 	count := len(tags) * rounds
 	ch := make(chan *rtt, count)
@@ -284,7 +284,12 @@ func (h *HealthPing) probeTags(tags []string, duration time.Duration, rounds int
 
 	results := make([]*rtt, 0, count)
 	for i := 0; i < count; i++ {
-		results = append(results, <-ch)
+		r := <-ch
+		if r.value > 0 {
+			// should not put results when network is down
+			h.PutResult(r.handler, r.value)
+		}
+		results = append(results, r)
 	}
 	return results
 }
