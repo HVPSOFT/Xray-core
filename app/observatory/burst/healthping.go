@@ -21,7 +21,7 @@ type HealthPingSettings struct {
 	Timeout       time.Duration `json:"timeout"`
 	HttpMethod    string        `json:"httpMethod"`
 	// ProbeBatch is how many outbounds are checked at a time; 0 checks all at once.
-	ProbeBatch int  `json:"probeBatch"`
+	ProbeBatch int `json:"probeBatch"`
 	// Lazy stops a check after the first batch that has a live outbound.
 	Lazy bool `json:"lazy"`
 }
