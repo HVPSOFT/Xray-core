@@ -63,7 +63,11 @@ func NewHealthPing(ctx context.Context, dispatcher routing.Dispatcher, config *H
 	}
 	if settings.Interval == 0 {
 		settings.Interval = time.Duration(1) * time.Minute
-	} else if settings.Interval < 10 {
+	} else if settings.Interval < 10*time.Second {
+		// Interval is a duration in nanoseconds; the check used to compare it with a
+		// bare 10 (ten nanoseconds), so the clamp never fired and sub-second
+		// intervals went through. Upstream fixed the same way in ca4b156b (PR #6106);
+		// taken on its own, without that commit's context cancellation.
 		errors.LogWarning(ctx, "health check interval is too small, 10s is applied")
 		settings.Interval = time.Duration(10) * time.Second
 	}
