@@ -1,0 +1,61 @@
+# Журнал изменений форка HVPSOFT/Xray-core
+
+Только наши изменения (ветка форка `hitwave` и ветка задачи `task/DEV-23`); история апстрима
+XTLS/Xray-core не перечисляется — она в `git log` до `v26.3.27`. Свежие записи — сверху; в скобках —
+коммиты ветки. Обоснования — в `doc/adr/` проекта tunnel-gobridge (ADR-0003, ADR-0005, ADR-0011) и в
+материалах задачи DEV-23.
+
+## 2026-12-29 — `task/DEV-23`
+
+### Исправлено
+
+- `app/observatory/burst`: клэмп `pingConfig.interval` сравнивал `time.Duration` (наносекунды) с
+  голым `10`, то есть с 10 **нс**, и потому не срабатывал никогда — `interval: 500ms` оставался
+  полусекундой. Теперь `< 10*time.Second` (10 с), как в upstream `ca4b156b` (PR #6106). Отмена
+  висящих проб через контекст из `ca4b156b` намеренно **не взята**: `libXray.SetObservatoryRunning`
+  перезапускает планировщик на том же `HealthPing`, и после паузы он унаследовал бы отменённый
+  контекст — пробы не пошли бы вовсе. Тесты: `TestNewHealthPingIntervalClamp` — `73b24edd`.
+- `gofmt` новых полей `HealthPingSettings` — `90bc6187`.
+
+### Добавлено
+
+- `HealthPingConfig`: `probeBatch` (сколько outbound'ов проверять за раз; `0` — все сразу, как
+  раньше) и `lazy` (остановиться после первой партии, в которой есть живой outbound). Файлы:
+  `app/observatory/burst/config.proto` и перегенерированный `config.pb.go`, проброс в
+  `infra/conf/router_strategy.go` (`healthCheckSettings`), партии в
+  `app/observatory/burst/healthping.go` (`splitBatches`, `anyAlive`, `probeTags`), тесты
+  `healthping_test.go` — `b0f01537`.
+- Отладочные маркеры пробы в логе вместо одной строки `checking <tag>`: `health check start: <tag>`
+  и `health check end: <tag> in <elapsed>, rtt <rtt>` (или `error: …` / `network is down`) — по ним
+  видно, какая проба зависла, а какая упала быстро — `b0f01537`.
+
+### Изменено
+
+- Непроверенные теги партий не попадают в `Results` → их нет в `ObservationResult`, и `leastLoad`
+  не видит их, пока до них не дойдёт очередь; с `roundRobin` `lazy` сочетать нельзя (он считает
+  непроверенные теги живыми). Случайный разброс времени плановой проверки (`duration`) теперь только
+  у первой партии — следующие стартуют сразу по завершении предыдущей.
+
+## 2026-09-16 — `task/DEV-23` (черри-пики из `origin/xray-wg-obf`)
+
+### Обфускация WireGuard (`c11e9426`)
+
+- Обфускация WireGuard по полю `obfp` у `wireguard`-outbound и `wireguard`-inbound: `proxy/wireguard/obf.go`,
+  поле `obfp` в `proxy/wireguard/config.proto` (+ `config.pb.go`), `infra/conf/wireguard.go`
+  (`obfp` + запрет вместе с `reserved`), обёртка bind'а в `client.go`/`server.go`, `bind.go` не
+  зануляет байты 1..3 при обфускации — `c11e9426` (оригинал `cc345f13`, bountyHntr).
+
+### Плоская раскладка `deps/` (`e66085bf`)
+
+- `go.mod`: `replace` на плоскую раскладку `../wgobfgo`, `../wgobfparams`, `../wgob`; вложенные
+  сабмодули (`wgob`, `wgobfgo`, `wgobfparams`) убраны — они уже лежат соседями в `deps/` проекта
+  tunnel-gobridge — `e66085bf` (оригинал `7bbabfac`, gandi47).
+
+## Ранее — ветка `hitwave` (до `task/DEV-23`)
+
+Правки форка под мобильный клиент, на которых основана `task/DEV-23`:
+
+- `4242fa0b` (2026-07-25) — iOS Memory leak on xhttp patch;
+- `b8eb50c5` (2026-09-18) — XHTTP: force-close global dialers on teardown; shorter UDP idle for the phone;
+- `de9e9344` (2026-09-24) — UDP relay ends with its link; non-IP DNS queries get NOERROR, not REFUSED;
+- `3f3f933c` (2026-09-24) — socks: each UDP ASSOCIATE gets its own socket, alive as long as its TCP.
