@@ -126,10 +126,19 @@ func TestProbePutsResultsAsTheyArrive(t *testing.T) {
 	defer server.Close()
 
 	slow := make(chan struct{})
-	defer close(slow)
+	done := make(chan struct{})
 
+	// The check runs in a goroutine of its own and reads the package-level
+	// tagged.Dialer from there, so the dialer may be restored only once that
+	// goroutine is gone: release the hung probe, wait for the check to return,
+	// and only then put the real dialer back (otherwise -race reports a write
+	// racing the probe's read).
 	saved := tagged.Dialer
-	defer func() { tagged.Dialer = saved }()
+	defer func() {
+		close(slow)
+		<-done
+		tagged.Dialer = saved
+	}()
 	tagged.Dialer = func(ctx context.Context, dispatcher routing.Dispatcher, dest net.Destination, tag string) (net.Conn, error) {
 		if tag == "p-slow" {
 			<-slow
@@ -144,7 +153,10 @@ func TestProbePutsResultsAsTheyArrive(t *testing.T) {
 		Timeout:     int64(time.Second),
 		// No probeBatch: both tags are one batch, as in a config without it.
 	})
-	go h.Check([]string{"p-slow", "p-fast"})
+	go func() {
+		defer close(done)
+		h.Check([]string{"p-slow", "p-fast"})
+	}()
 
 	deadline := time.Now().Add(400 * time.Millisecond)
 	for time.Now().Before(deadline) {
