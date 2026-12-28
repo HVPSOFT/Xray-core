@@ -1,8 +1,9 @@
 package conf
 
 import (
-	"google.golang.org/protobuf/proto"
 	"strings"
+
+	"google.golang.org/protobuf/proto"
 
 	"github.com/xtls/xray-core/app/observatory/burst"
 	"github.com/xtls/xray-core/app/router"
@@ -53,6 +54,10 @@ type healthCheckSettings struct {
 	SamplingCount int               `json:"sampling"`
 	Timeout       duration.Duration `json:"timeout"`
 	HttpMethod    string            `json:"httpMethod"`
+	// ProbeBatch limits how many outbounds are probed at a time; 0 probes all at once.
+	ProbeBatch int32 `json:"probeBatch"`
+	// Lazy stops the check after the first batch with a live outbound.
+	Lazy bool `json:"lazy"`
 }
 
 func (h healthCheckSettings) Build() (proto.Message, error) {
@@ -69,6 +74,8 @@ func (h healthCheckSettings) Build() (proto.Message, error) {
 		Timeout:       int64(h.Timeout),
 		SamplingCount: int32(h.SamplingCount),
 		HttpMethod:    httpMethod,
+		ProbeBatch:    h.ProbeBatch,
+		Lazy:          h.Lazy,
 	}, nil
 }
 

@@ -20,6 +20,10 @@ type HealthPingSettings struct {
 	SamplingCount int           `json:"sampling"`
 	Timeout       time.Duration `json:"timeout"`
 	HttpMethod    string        `json:"httpMethod"`
+	// ProbeBatch is how many outbounds are checked at a time; 0 checks all at once.
+	ProbeBatch int  `json:"probeBatch"`
+	// Lazy stops a check after the first batch that has a live outbound.
+	Lazy bool `json:"lazy"`
 }
 
 // HealthPing is the health checker for balancers
@@ -53,6 +57,8 @@ func NewHealthPing(ctx context.Context, dispatcher routing.Dispatcher, config *H
 			SamplingCount: int(config.SamplingCount),
 			Timeout:       time.Duration(config.Timeout),
 			HttpMethod:    httpMethod,
+			ProbeBatch:    int(config.ProbeBatch),
+			Lazy:          config.Lazy,
 		}
 	}
 	if settings.Destination == "" {
@@ -73,6 +79,9 @@ func NewHealthPing(ctx context.Context, dispatcher routing.Dispatcher, config *H
 	}
 	if settings.SamplingCount <= 0 {
 		settings.SamplingCount = 10
+	}
+	if settings.ProbeBatch < 0 {
+		settings.ProbeBatch = 0
 	}
 	if settings.Timeout <= 0 {
 		// results are saved after all health pings finish,
@@ -154,12 +163,70 @@ type rtt struct {
 }
 
 // doCheck performs the 'rounds' amount checks in given 'duration'. You should make
-// sure all tags are valid for current balancer
+// sure all tags are valid for current balancer.
+//
+// With Settings.ProbeBatch > 0 the tags are checked in batches of that size, one
+// batch after another, instead of all at once. With Settings.Lazy the check stops
+// after the first batch that contains a live tag: the tags of the later batches
+// are neither probed nor reported, so they keep no status in the observation and
+// take no part in leastLoad's choice until a batch reaches them.
 func (h *HealthPing) doCheck(tags []string, duration time.Duration, rounds int) {
-	count := len(tags) * rounds
-	if count == 0 {
+	if len(tags)*rounds == 0 {
 		return
 	}
+	for i, batch := range splitBatches(tags, h.Settings.ProbeBatch) {
+		// A scheduled check spreads its rounds over 'duration' at random. Only the
+		// first batch gets that spread: the next batch starts as soon as the
+		// previous one is done, by which time the spread has been served.
+		batchDelay := duration
+		if i > 0 {
+			batchDelay = 0
+		}
+		results := h.probeTags(batch, batchDelay, rounds)
+		for _, r := range results {
+			if r.value > 0 {
+				// should not put results when network is down
+				h.PutResult(r.handler, r.value)
+			}
+		}
+		if h.Settings.Lazy && anyAlive(results) {
+			return
+		}
+	}
+}
+
+// splitBatches cuts tags into batches of at most size. size <= 0 means a single
+// batch holding every tag, which is the behaviour without probeBatch.
+func splitBatches(tags []string, size int) [][]string {
+	if size <= 0 || size >= len(tags) {
+		return [][]string{tags}
+	}
+	batches := make([][]string, 0, (len(tags)+size-1)/size)
+	for start := 0; start < len(tags); start += size {
+		end := start + size
+		if end > len(tags) {
+			end = len(tags)
+		}
+		batches = append(batches, tags[start:end])
+	}
+	return batches
+}
+
+// anyAlive reports whether any of the measured tags came back with a real rtt: a
+// failed probe carries rttFailed, and a zero value means the network itself was down.
+func anyAlive(results []*rtt) bool {
+	for _, r := range results {
+		if r.value > 0 && r.value != rttFailed {
+			return true
+		}
+	}
+	return false
+}
+
+// probeTags runs 'rounds' checks of each tag in tags, staggered over 'duration',
+// and returns one result per check once all of them have been measured.
+func (h *HealthPing) probeTags(tags []string, duration time.Duration, rounds int) []*rtt {
+	count := len(tags) * rounds
 	ch := make(chan *rtt, count)
 
 	for _, tag := range tags {
@@ -177,9 +244,14 @@ func (h *HealthPing) doCheck(tags []string, duration time.Duration, rounds int) 
 				delay = time.Duration(dice.RollInt63n(int64(duration)))
 			}
 			time.AfterFunc(delay, func() {
-				errors.LogDebug(h.ctx, "checking ", handler)
+				// Bracket the probe in the log: the pair of lines plus the elapsed
+				// time tells a hung probe from a fast failure.
+				errors.LogDebug(h.ctx, "health check start: ", handler)
+				start := time.Now()
 				delay, err := client.MeasureDelay(h.Settings.HttpMethod)
+				elapsed := time.Since(start)
 				if err == nil {
+					errors.LogDebug(h.ctx, "health check end: ", handler, " in ", elapsed, ", rtt ", delay)
 					ch <- &rtt{
 						handler: handler,
 						value:   delay,
@@ -187,6 +259,7 @@ func (h *HealthPing) doCheck(tags []string, duration time.Duration, rounds int) 
 					return
 				}
 				if !h.checkConnectivity() {
+					errors.LogDebug(h.ctx, "health check end: ", handler, " in ", elapsed, ", network is down")
 					errors.LogWarning(h.ctx, "network is down")
 					ch <- &rtt{
 						handler: handler,
@@ -194,6 +267,7 @@ func (h *HealthPing) doCheck(tags []string, duration time.Duration, rounds int) 
 					}
 					return
 				}
+				errors.LogDebug(h.ctx, "health check end: ", handler, " in ", elapsed, ", error: ", err)
 				errors.LogWarning(h.ctx, fmt.Sprintf(
 					"error ping %s with %s: %s",
 					h.Settings.Destination,
@@ -207,13 +281,12 @@ func (h *HealthPing) doCheck(tags []string, duration time.Duration, rounds int) 
 			})
 		}
 	}
+
+	results := make([]*rtt, 0, count)
 	for i := 0; i < count; i++ {
-		rtt := <-ch
-		if rtt.value > 0 {
-			// should not put results when network is down
-			h.PutResult(rtt.handler, rtt.value)
-		}
+		results = append(results, <-ch)
 	}
+	return results
 }
 
 // PutResult put a ping rtt to results
