@@ -34,6 +34,16 @@ XTLS/Xray-core не перечисляется — она в `git log` до `v26
   `SetObservatoryRunning(true)` `CheckObservatory("r-01")` даёт `alive=true`.
 - Наши `probeBatch`/`lazy`, потоковый `PutResult` и маркеры пробы в логе перенесены на новый
   `doCheck(ctx, …)` (останов таймеров по `ctx.Done()`), тесты `healthping_test.go` сохранены.
+- `transport/internet/splithttp`: после слияния при ошибке `OpenStream` соединение не закрывалось —
+  `conn.Close()` потерян на трёх выходах `dialer.go` (`stream-one`, `stream-down`, `stream-up`), из-за
+  чего `XmuxClient.Running` оставался посчитанным и `maybeClose` никогда не закрывал вытесненный
+  клиент; `splitConn.Close()` потерял nil-проверки сторон и возвращал ошибку writer'а вместо reader'а.
+  Возвращено как в `4242fa0b`/`b8eb50c5`; тесты `close_test.go` — `e2a1b90e`.
+- `proxy/socks`: старый `association_test.go` (`3f3f933c`, 160 строк) ушёл вместе с нашим кодом
+  ассоциаций — апстрим (`#6149`, `#6325`) сделал то же самое сам (`TempUDPConn`, свой сокет на
+  ассоциацию). Новый `association_test.go` проверяет ассоциацию на апстримном relay: живёт, пока
+  открыта управляющая TCP-связь, и заканчивается с её закрытием или с концом outbound-линка —
+  `e2a1b90e`.
 
 ## 2026-12-29 — `task/DEV-23`
 
