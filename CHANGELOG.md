@@ -37,8 +37,11 @@ XTLS/Xray-core не перечисляется — она в `git log` до `v26
 - `transport/internet/splithttp`: после слияния при ошибке `OpenStream` соединение не закрывалось —
   `conn.Close()` потерян на трёх выходах `dialer.go` (`stream-one`, `stream-down`, `stream-up`), из-за
   чего `XmuxClient.Running` оставался посчитанным и `maybeClose` никогда не закрывал вытесненный
-  клиент; `splitConn.Close()` потерял nil-проверки сторон и возвращал ошибку writer'а вместо reader'а.
-  Возвращено как в `4242fa0b`/`b8eb50c5`; тесты `close_test.go` — `e2a1b90e`.
+  клиент; `splitConn.Close()` потерял nil-проверки сторон и возвращал ошибку writer'а вместо ошибки
+  reader'а (при упавшем только reader'е — `nil`). Возвращено как в `4242fa0b`/`b8eb50c5`, и
+  усилено: `Close()` освобождает обе стороны, а ошибки соединяет `errors.Join(reader, writer)` —
+  ошибка reader'а сообщается всегда и не теряется за ошибкой writer'а; тесты `close_test.go` —
+  `e2a1b90e`, `2dfd234a`.
 - `proxy/socks`: старый `association_test.go` (`3f3f933c`, 160 строк) ушёл вместе с нашим кодом
   ассоциаций — апстрим (`#6149`, `#6325`) сделал то же самое сам (`TempUDPConn`, свой сокет на
   ассоциацию). Новый `association_test.go` проверяет ассоциацию на апстримном relay: живёт, пока
