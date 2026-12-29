@@ -66,6 +66,7 @@ type WireGuardConfig struct {
 	MTU         int32                  `json:"mtu"`
 	Reserved    []byte                 `json:"reserved"`
 	DNS         []string               `json:"remoteDNS"`
+	Obfp        string                 `json:"obfp"`
 }
 
 func (c *WireGuardConfig) Build() (proto.Message, error) {
@@ -123,6 +124,11 @@ func (c *WireGuardConfig) Build() (proto.Message, error) {
 		return nil, errors.New(`"reserved" should be empty or 3 bytes`)
 	}
 	config.Reserved = c.Reserved
+
+	if c.Obfp != "" && len(c.Reserved) != 0 {
+		return nil, errors.New(`"obfp" and "reserved" cannot be used together`)
+	}
+	config.Obfp = c.Obfp
 
 	config.IsClient = c.IsClient
 	config.NoKernelTun = c.NoKernelTun

@@ -21,6 +21,9 @@ type bind struct {
 	listenFunc  func(ctx context.Context) (net.PacketConn, error)
 	downFunc    func() error
 	reserved    []byte
+	// obf is set when the tunnel runs behind the "obfp" obfuscation layer: the
+	// obfuscation owns header bytes 1..3, so they must not be zeroed on receive.
+	obf bool
 
 	net.PacketConn
 	closeCh chan struct{}
@@ -70,7 +73,7 @@ func (b *bind) Open(port uint16) (fns []conn.ReceiveFunc, actualPort uint16, err
 					errors.LogErrorInner(context.Background(), err, "bind recv err")
 					continue
 				}
-				if n > 3 {
+				if n > 3 && !b.obf {
 					bufs[0][1] = 0
 					bufs[0][2] = 0
 					bufs[0][3] = 0

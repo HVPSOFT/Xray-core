@@ -28,5 +28,12 @@ message HealthPingConfig {
   int64 timeout = 5;
   // http method to make request
   string httpMethod = 6;
+  // probe batch is the amount of outbounds checked at a time.
+  // 0 (the default) checks every selected outbound at once.
+  int32 probeBatch = 7;
+  // lazy stops a check after the first batch that contains a live outbound,
+  // leaving the outbounds of the later batches unprobed and unreported.
+  // Only meaningful together with probeBatch.
+  bool lazy = 8;
 
 }

@@ -1,6 +1,7 @@
 package splithttp
 
 import (
+	"errors"
 	"io"
 	"net"
 	"time"
@@ -27,17 +28,19 @@ func (c *splitConn) Close() error {
 		c.onClose()
 	}
 
-	err := c.writer.Close()
-	err2 := c.reader.Close()
-	if err != nil {
-		return err
+	// a dial that failed part-way leaves one side unset, and Close is what releases the
+	// side that did come up. Both sides are always released, whatever the first one returns,
+	// and neither error is dropped: the reader's comes first, so a reader failure is never
+	// hidden behind the writer's (upstream returned the writer's, which is nil when only the
+	// reader failed) and a writer failure is not lost either.
+	var writerErr, readerErr error
+	if c.writer != nil {
+		writerErr = c.writer.Close()
 	}
-
-	if err2 != nil {
-		return err
+	if c.reader != nil {
+		readerErr = c.reader.Close()
 	}
-
-	return nil
+	return errors.Join(readerErr, writerErr)
 }
 
 func (c *splitConn) LocalAddr() net.Addr {

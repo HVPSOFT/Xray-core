@@ -457,6 +457,9 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 		}
 		conn.reader, conn.remoteAddr, conn.localAddr, err = httpClient.OpenStream(ctx, requestURL.String(), sessionId, reader, false)
 		if err != nil { // browser dialer only
+			// AddRunning above is balanced only by Close: returning without it leaves the
+			// client counted as busy forever, and maybeClose never retires it
+			conn.Close()
 			return nil, err
 		}
 		return stat.Connection(&conn), nil
@@ -466,6 +469,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 		}
 		conn.reader, conn.remoteAddr, conn.localAddr, err = httpClient2.OpenStream(ctx, requestURL2.String(), sessionId, nil, false)
 		if err != nil { // browser dialer only
+			conn.Close()
 			return nil, err
 		}
 	}
@@ -475,6 +479,9 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 		}
 		_, _, _, err = httpClient.OpenStream(ctx, requestURL.String(), sessionId, reader, true)
 		if err != nil { // browser dialer only
+			// the stream-down request above is already live; without this it is orphaned
+			// with its full HTTP/2 receive window still allocated
+			conn.Close()
 			return nil, err
 		}
 		return stat.Connection(&conn), nil

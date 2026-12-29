@@ -277,6 +277,7 @@ func (s *Server) Start() error {
 	}
 	bind := &bind{
 		listenFunc: listenFunc,
+		obf:        s.conf.Obfp != "",
 	}
 	logger := &device.Logger{
 		Verbosef: func(format string, args ...any) {
@@ -292,7 +293,11 @@ func (s *Server) Start() error {
 			})
 		},
 	}
-	dev := device.NewDevice(s.tun, bind, logger)
+	obfBind, err := wrapObfBind(bind, s.conf)
+	if err != nil {
+		return err
+	}
+	dev := device.NewDevice(s.tun, obfBind, logger)
 	var cfg strings.Builder
 	cfg.WriteString("private_key=" + s.conf.SecretKey + "\n")
 	s.users.Range(func(key, value any) bool {
@@ -309,7 +314,7 @@ func (s *Server) Start() error {
 		}
 		return true
 	})
-	err := dev.IpcSet(cfg.String())
+	err = dev.IpcSet(cfg.String())
 	if err != nil {
 		return err
 	}

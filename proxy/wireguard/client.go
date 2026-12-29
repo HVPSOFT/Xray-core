@@ -122,7 +122,7 @@ func NewClient(ctx context.Context, conf *DeviceConfig) (*Handler, error) {
 	}
 
 	blockup := newblockup(tun)
-	bind := &bind{}
+	bind := &bind{obf: conf.Obfp != ""}
 	logger := &device.Logger{
 		Verbosef: func(format string, args ...any) {
 			log.Record(&log.GeneralMessage{
@@ -137,7 +137,11 @@ func NewClient(ctx context.Context, conf *DeviceConfig) (*Handler, error) {
 			})
 		},
 	}
-	dev := device.NewDevice(blockup, bind, logger)
+	obfBind, err := wrapObfBind(bind, conf)
+	if err != nil {
+		return nil, err
+	}
+	dev := device.NewDevice(blockup, obfBind, logger)
 	bind.ctx = context.Background()
 	bind.resolveFunc = MakeResolveLocal(d, streamSettings)
 	bind.listenFunc = func(ctx context.Context) (net.PacketConn, error) {
