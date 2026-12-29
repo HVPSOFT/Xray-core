@@ -27,14 +27,21 @@ func (c *splitConn) Close() error {
 		c.onClose()
 	}
 
-	err := c.writer.Close()
-	err2 := c.reader.Close()
+	// a dial that failed part-way leaves one side unset, and Close is what releases the
+	// side that did come up
+	var err, err2 error
+	if c.writer != nil {
+		err = c.writer.Close()
+	}
+	if c.reader != nil {
+		err2 = c.reader.Close()
+	}
 	if err != nil {
 		return err
 	}
 
 	if err2 != nil {
-		return err
+		return err2
 	}
 
 	return nil
