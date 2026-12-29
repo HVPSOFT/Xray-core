@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common/dice"
@@ -28,11 +29,19 @@ type HealthPingSettings struct {
 
 // HealthPing is the health checker for balancers
 type HealthPing struct {
-	ctx         context.Context
-	dispatcher  routing.Dispatcher
-	access      sync.Mutex
-	ticker      *time.Ticker
-	tickerClose chan struct{}
+	// parentCtx is the context NewHealthPing was given. It is never cancelled by
+	// us: each scheduler run derives a fresh cancellable context from it, see
+	// StartScheduler.
+	parentCtx context.Context
+	ctx       context.Context
+	cancelCtx context.CancelFunc
+	// ctxMu guards the ctx/cancelCtx pair: StartScheduler replaces it while
+	// Check may be reading it.
+	ctxMu         sync.Mutex
+	cancelPending atomic.Pointer[context.CancelFunc]
+	dispatcher    routing.Dispatcher
+	access        sync.Mutex
+	ticker        *time.Ticker
 
 	Settings *HealthPingSettings
 	Results  map[string]*HealthPingRTTS
@@ -68,14 +77,10 @@ func NewHealthPing(ctx context.Context, dispatcher routing.Dispatcher, config *H
 		settings.Destination = "https://connectivitycheck.gstatic.com/generate_204"
 	}
 	if settings.Interval == 0 {
-		settings.Interval = time.Duration(1) * time.Minute
+		settings.Interval = 1 * time.Minute
 	} else if settings.Interval < 10*time.Second {
-		// Interval is a duration in nanoseconds; the check used to compare it with a
-		// bare 10 (ten nanoseconds), so the clamp never fired and sub-second
-		// intervals went through. Upstream fixed the same way in ca4b156b (PR #6106);
-		// taken on its own, without that commit's context cancellation.
 		errors.LogWarning(ctx, "health check interval is too small, 10s is applied")
-		settings.Interval = time.Duration(10) * time.Second
+		settings.Interval = 10 * time.Second
 	}
 	if settings.SamplingCount <= 0 {
 		settings.SamplingCount = 10
@@ -86,10 +91,13 @@ func NewHealthPing(ctx context.Context, dispatcher routing.Dispatcher, config *H
 	if settings.Timeout <= 0 {
 		// results are saved after all health pings finish,
 		// a larger timeout could possibly makes checks run longer
-		settings.Timeout = time.Duration(5) * time.Second
+		settings.Timeout = 5 * time.Second
 	}
+	ctx, cancel := context.WithCancel(ctx)
 	return &HealthPing{
+		parentCtx:  ctx,
 		ctx:        ctx,
+		cancelCtx:  cancel,
 		dispatcher: dispatcher,
 		Settings:   settings,
 		Results:    nil,
@@ -103,13 +111,24 @@ func (h *HealthPing) StartScheduler(selector func() ([]string, error)) {
 	}
 	interval := h.Settings.Interval * time.Duration(h.Settings.SamplingCount)
 	ticker := time.NewTicker(interval)
-	tickerClose := make(chan struct{})
 	h.ticker = ticker
-	h.tickerClose = tickerClose
+
+	// Every scheduler run gets a fresh cancellable context derived from the
+	// parent. StopScheduler cancels the run's context, and the observatory can be
+	// stopped and started again on this same HealthPing (SetObservatoryRunning):
+	// reusing the cancelled one would leave the resumed scheduler, Check and the
+	// on-demand probes dead.
+	ctx, cancel := context.WithCancel(h.parentCtx)
+	h.ctxMu.Lock()
+	h.ctx, h.cancelCtx = ctx, cancel
+	h.ctxMu.Unlock()
+	h.cancelPending.Store(nil)
+
+	// init run to get a fast check result
 	go func() {
 		tags, err := selector()
 		if err != nil {
-			errors.LogWarning(h.ctx, "error select outbounds for initial health check: ", err)
+			errors.LogWarning(ctx, "error select outbounds for initial health check: ", err)
 			return
 		}
 		h.Check(tags)
@@ -120,16 +139,23 @@ func (h *HealthPing) StartScheduler(selector func() ([]string, error)) {
 			go func() {
 				tags, err := selector()
 				if err != nil {
-					errors.LogWarning(h.ctx, "error select outbounds for scheduled health check: ", err)
+					errors.LogWarning(ctx, "error select outbounds for scheduled health check: ", err)
 					return
 				}
-				h.doCheck(tags, interval, h.Settings.SamplingCount)
+				subCtx, cancelSub := context.WithCancel(ctx)
+				old := h.cancelPending.Swap(&cancelSub)
+				if old != nil {
+					errors.LogDebug(ctx, "scheduled health check not finished before next round, canceling previous one")
+					(*old)()
+				}
+				h.doCheck(subCtx, tags, interval, h.Settings.SamplingCount)
+				h.cancelPending.CompareAndSwap(&cancelSub, nil)
 				h.Cleanup(tags)
 			}()
 			select {
 			case <-ticker.C:
 				continue
-			case <-tickerClose:
+			case <-ctx.Done():
 				return
 			}
 		}
@@ -143,8 +169,20 @@ func (h *HealthPing) StopScheduler() {
 	}
 	h.ticker.Stop()
 	h.ticker = nil
-	close(h.tickerClose)
-	h.tickerClose = nil
+	h.ctxMu.Lock()
+	cancel := h.cancelCtx
+	h.ctxMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// currentCtx returns the context of the running scheduler, or the one created
+// with the HealthPing when no scheduler was ever started.
+func (h *HealthPing) currentCtx() context.Context {
+	h.ctxMu.Lock()
+	defer h.ctxMu.Unlock()
+	return h.ctx
 }
 
 // Check implements the HealthChecker
@@ -152,8 +190,9 @@ func (h *HealthPing) Check(tags []string) error {
 	if len(tags) == 0 {
 		return nil
 	}
-	errors.LogInfo(h.ctx, "perform one-time health check for tags ", tags)
-	h.doCheck(tags, 0, 1)
+	ctx := h.currentCtx()
+	errors.LogInfo(ctx, "perform one-time health check for tags ", tags)
+	h.doCheck(ctx, tags, 0, 1)
 	return nil
 }
 
@@ -173,8 +212,8 @@ type rtt struct {
 //
 // Results are put as each probe answers, not when the batch is over: a tag that
 // replies quickly becomes selectable at once even if another tag of its batch
-// hangs until the timeout.
-func (h *HealthPing) doCheck(tags []string, duration time.Duration, rounds int) {
+// hangs until the timeout. A cancelled ctx stops all pending checks.
+func (h *HealthPing) doCheck(ctx context.Context, tags []string, duration time.Duration, rounds int) {
 	if len(tags)*rounds == 0 {
 		return
 	}
@@ -186,7 +225,10 @@ func (h *HealthPing) doCheck(tags []string, duration time.Duration, rounds int) 
 		if i > 0 {
 			batchDelay = 0
 		}
-		results := h.probeTags(batch, batchDelay, rounds)
+		results := h.probeTags(ctx, batch, batchDelay, rounds)
+		if ctx.Err() != nil {
+			return
+		}
 		if h.Settings.Lazy && anyAlive(results) {
 			return
 		}
@@ -224,15 +266,15 @@ func anyAlive(results []*rtt) bool {
 // probeTags runs 'rounds' checks of each tag in tags, staggered over 'duration'.
 // It puts every result into the observation as soon as that probe answers — so a
 // fast tag becomes selectable without waiting for a hung one — and returns all
-// results of the batch once the last probe is done.
-func (h *HealthPing) probeTags(tags []string, duration time.Duration, rounds int) []*rtt {
+// results of the batch once the last probe is done or the context is cancelled.
+func (h *HealthPing) probeTags(ctx context.Context, tags []string, duration time.Duration, rounds int) []*rtt {
 	count := len(tags) * rounds
 	ch := make(chan *rtt, count)
-
+	timers := make([]*time.Timer, 0, count)
 	for _, tag := range tags {
 		handler := tag
 		client := newPingClient(
-			h.ctx,
+			ctx,
 			h.dispatcher,
 			h.Settings.Destination,
 			h.Settings.Timeout,
@@ -243,15 +285,15 @@ func (h *HealthPing) probeTags(tags []string, duration time.Duration, rounds int
 			if duration > 0 {
 				delay = time.Duration(dice.RollInt63n(int64(duration)))
 			}
-			time.AfterFunc(delay, func() {
+			timers = append(timers, time.AfterFunc(delay, func() {
 				// Bracket the probe in the log: the pair of lines plus the elapsed
 				// time tells a hung probe from a fast failure.
-				errors.LogDebug(h.ctx, "health check start: ", handler)
+				errors.LogDebug(ctx, "health check start: ", handler)
 				start := time.Now()
 				delay, err := client.MeasureDelay(h.Settings.HttpMethod)
 				elapsed := time.Since(start)
 				if err == nil {
-					errors.LogDebug(h.ctx, "health check end: ", handler, " in ", elapsed, ", rtt ", delay)
+					errors.LogDebug(ctx, "health check end: ", handler, " in ", elapsed, ", rtt ", delay)
 					ch <- &rtt{
 						handler: handler,
 						value:   delay,
@@ -259,16 +301,16 @@ func (h *HealthPing) probeTags(tags []string, duration time.Duration, rounds int
 					return
 				}
 				if !h.checkConnectivity() {
-					errors.LogDebug(h.ctx, "health check end: ", handler, " in ", elapsed, ", network is down")
-					errors.LogWarning(h.ctx, "network is down")
+					errors.LogDebug(ctx, "health check end: ", handler, " in ", elapsed, ", network is down")
+					errors.LogWarning(ctx, "network is down")
 					ch <- &rtt{
 						handler: handler,
 						value:   0,
 					}
 					return
 				}
-				errors.LogDebug(h.ctx, "health check end: ", handler, " in ", elapsed, ", error: ", err)
-				errors.LogWarning(h.ctx, fmt.Sprintf(
+				errors.LogDebug(ctx, "health check end: ", handler, " in ", elapsed, ", error: ", err)
+				errors.LogWarning(ctx, fmt.Sprintf(
 					"error ping %s with %s: %s",
 					h.Settings.Destination,
 					handler,
@@ -278,18 +320,24 @@ func (h *HealthPing) probeTags(tags []string, duration time.Duration, rounds int
 					handler: handler,
 					value:   rttFailed,
 				}
-			})
+			}))
 		}
 	}
-
 	results := make([]*rtt, 0, count)
 	for i := 0; i < count; i++ {
-		r := <-ch
-		if r.value > 0 {
-			// should not put results when network is down
-			h.PutResult(r.handler, r.value)
+		select {
+		case r := <-ch:
+			if r.value > 0 {
+				// should not put results when network is down
+				h.PutResult(r.handler, r.value)
+			}
+			results = append(results, r)
+		case <-ctx.Done():
+			for _, timer := range timers {
+				timer.Stop()
+			}
+			return results
 		}
-		results = append(results, r)
 	}
 	return results
 }

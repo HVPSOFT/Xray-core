@@ -11,9 +11,8 @@ type closeCountingConn struct {
 	closedAll int
 }
 
-func (c *closeCountingConn) IsClosed() bool        { return false }
-func (c *closeCountingConn) CloseIdleConnections() {}
-func (c *closeCountingConn) CloseAllConnections()  { c.closedAll++ }
+func (c *closeCountingConn) IsClosed() bool       { return false }
+func (c *closeCountingConn) CloseAllConnections() { c.closedAll++ }
 
 func TestCloseGlobalDialersClosesEveryClientAndForgetsTheMap(t *testing.T) {
 	conn := &closeCountingConn{}

@@ -8,32 +8,37 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
 )
 
-// drainGrace bounds how long an evicted-but-still-busy client is tracked. Its usage counter
-// should reach zero long before this; the deadline only stops a client whose counter never
-// settles from being retained forever.
-const drainGrace = 5 * time.Minute
-
 type XmuxConn interface {
 	IsClosed() bool
-	// CloseIdleConnections releases the underlying connections that have no request in
-	// flight. Evicting a client from the manager only drops the reference: the read loop
-	// of a live connection keeps the whole transport reachable, so without this the
-	// connection survives until its idle timeout fires minutes later.
-	CloseIdleConnections()
-	// CloseAllConnections closes the busy ones too. Only for tearing the client down.
-	CloseAllConnections()
 }
 
 type XmuxClient struct {
 	XmuxConn     XmuxConn
-	OpenUsage    atomic.Int32
+	Running      atomic.Int32
 	leftUsage    int32
 	LeftRequests atomic.Int32
 	UnreusableAt time.Time
-	drainUntil   time.Time
+	NotUsed      atomic.Bool
+}
+
+func (c *XmuxClient) AddRunning() {
+	c.Running.Add(1)
+}
+
+func (c *XmuxClient) DoneRunning() {
+	c.Running.Add(-1)
+	c.maybeClose()
+}
+
+// close the XmuxConn if it is not used and has no running requests
+func (c *XmuxClient) maybeClose() {
+	if c.NotUsed.Load() && c.Running.Load() <= 0 {
+		common.Close(c.XmuxConn)
+	}
 }
 
 type XmuxManager struct {
@@ -42,9 +47,6 @@ type XmuxManager struct {
 	connections int32
 	newConnFunc func() XmuxConn
 	xmuxClients []*XmuxClient
-	// evicted clients that still had open usage when they were removed, kept only until
-	// their connections can be closed
-	draining []*XmuxClient
 }
 
 func NewXmuxManager(xmuxConfig XmuxConfig, newConnFunc func() XmuxConn) *XmuxManager {
@@ -57,40 +59,17 @@ func NewXmuxManager(xmuxConfig XmuxConfig, newConnFunc func() XmuxConn) *XmuxMan
 	}
 }
 
-// evict retires a client. Idle connections go away immediately; a client that is still in
-// use is parked in draining so its connections are released once the last session ends.
-func (m *XmuxManager) evict(xmuxClient *XmuxClient) {
-	xmuxClient.XmuxConn.CloseIdleConnections()
-	if xmuxClient.OpenUsage.Load() > 0 && !xmuxClient.XmuxConn.IsClosed() {
-		xmuxClient.drainUntil = time.Now().Add(drainGrace)
-		m.draining = append(m.draining, xmuxClient)
-	}
-}
-
-func (m *XmuxManager) drain() { // when locking
-	for i := 0; i < len(m.draining); {
-		xmuxClient := m.draining[i]
-		xmuxClient.XmuxConn.CloseIdleConnections()
-		if xmuxClient.OpenUsage.Load() <= 0 || xmuxClient.XmuxConn.IsClosed() ||
-			time.Now().After(xmuxClient.drainUntil) {
-			m.draining = append(m.draining[:i], m.draining[i+1:]...)
-		} else {
-			i++
-		}
-	}
-}
-
-// Close tears down every client, in use or draining, and forgets them. The manager must not
-// be used afterwards; CloseGlobalDialers drops it from the map before calling this.
+// Close tears down every client, in use or not, and forgets them. The manager must not be
+// used afterwards; CloseGlobalDialers drops it from the map before calling this.
 func (m *XmuxManager) Close() {
 	for _, xmuxClient := range m.xmuxClients {
-		xmuxClient.XmuxConn.CloseAllConnections()
-	}
-	for _, xmuxClient := range m.draining {
-		xmuxClient.XmuxConn.CloseAllConnections()
+		if c, ok := xmuxClient.XmuxConn.(interface{ CloseAllConnections() }); ok {
+			c.CloseAllConnections()
+		} else {
+			common.Close(xmuxClient.XmuxConn)
+		}
 	}
 	m.xmuxClients = nil
-	m.draining = nil
 }
 
 func (m *XmuxManager) newXmuxClient() *XmuxClient {
@@ -113,8 +92,14 @@ func (m *XmuxManager) newXmuxClient() *XmuxClient {
 }
 
 func (m *XmuxManager) GetXmuxClient(ctx context.Context) *XmuxClient { // when locking
-	m.drain()
+	return m.getXmuxClient(ctx, true)
+}
 
+func (m *XmuxManager) GetExistingXmuxClient(ctx context.Context) *XmuxClient {
+	return m.getXmuxClient(ctx, false)
+}
+
+func (m *XmuxManager) getXmuxClient(ctx context.Context, create bool) *XmuxClient {
 	for i := 0; i < len(m.xmuxClients); {
 		xmuxClient := m.xmuxClients[i]
 		if xmuxClient.XmuxConn.IsClosed() ||
@@ -122,23 +107,27 @@ func (m *XmuxManager) GetXmuxClient(ctx context.Context) *XmuxClient { // when l
 			xmuxClient.LeftRequests.Load() <= 0 ||
 			(xmuxClient.UnreusableAt != time.Time{} && time.Now().After(xmuxClient.UnreusableAt)) {
 			errors.LogDebug(ctx, "XMUX: removing xmuxClient, IsClosed() = ", xmuxClient.XmuxConn.IsClosed(),
-				", OpenUsage = ", xmuxClient.OpenUsage.Load(),
+				", Running = ", xmuxClient.Running.Load(),
 				", leftUsage = ", xmuxClient.leftUsage,
 				", LeftRequests = ", xmuxClient.LeftRequests.Load(),
 				", UnreusableAt = ", xmuxClient.UnreusableAt)
+			xmuxClient.NotUsed.Store(true)
+			xmuxClient.maybeClose()
 			m.xmuxClients = append(m.xmuxClients[:i], m.xmuxClients[i+1:]...)
-			m.evict(xmuxClient)
 		} else {
 			i++
 		}
 	}
 
 	if len(m.xmuxClients) == 0 {
+		if !create {
+			return nil
+		}
 		errors.LogDebug(ctx, "XMUX: creating xmuxClient because xmuxClients is empty")
 		return m.newXmuxClient()
 	}
 
-	if m.connections > 0 && len(m.xmuxClients) < int(m.connections) {
+	if create && m.connections > 0 && len(m.xmuxClients) < int(m.connections) {
 		errors.LogDebug(ctx, "XMUX: creating xmuxClient because maxConnections was not hit, xmuxClients = ", len(m.xmuxClients))
 		return m.newXmuxClient()
 	}
@@ -146,7 +135,7 @@ func (m *XmuxManager) GetXmuxClient(ctx context.Context) *XmuxClient { // when l
 	xmuxClients := make([]*XmuxClient, 0)
 	if m.concurrency > 0 {
 		for _, xmuxClient := range m.xmuxClients {
-			if xmuxClient.OpenUsage.Load() < m.concurrency {
+			if xmuxClient.Running.Load() < m.concurrency {
 				xmuxClients = append(xmuxClients, xmuxClient)
 			}
 		}
@@ -155,6 +144,9 @@ func (m *XmuxManager) GetXmuxClient(ctx context.Context) *XmuxClient { // when l
 	}
 
 	if len(xmuxClients) == 0 {
+		if !create {
+			return nil
+		}
 		errors.LogDebug(ctx, "XMUX: creating xmuxClient because maxConcurrency was hit, xmuxClients = ", len(m.xmuxClients))
 		return m.newXmuxClient()
 	}
