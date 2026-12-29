@@ -5,6 +5,36 @@ XTLS/Xray-core не перечисляется — она в `git log` до `v26
 коммиты ветки. Обоснования — в `doc/adr/` проекта tunnel-gobridge (ADR-0003, ADR-0005, ADR-0011) и в
 материалах задачи DEV-23.
 
+## 2026-12-29 — `obf-xray-auto` (ветка задачи от `task/DEV-23`, база — `hitwave`, v26.10.21)
+
+### Изменено
+
+- Ветка `task/DEV-23` влита в `origin/hitwave` (v26.10.21): в ядро приехали 338 коммитов апстрима —
+  новое шифрование VLESS (`vlessenc`), переписанный WireGuard (`netstack.go` вместо `tun.go`/`gvisortun`),
+  `x/net v0.61.0`, `go 1.27`, отмена висящих проб в `burst` (`ca4b156b`), статистика соединений.
+  Конфликты: `proxy/wireguard/*`, `infra/conf/wireguard.go`, `app/observatory/burst/healthping.go`,
+  `go.mod`/`go.sum`.
+
+### Добавлено
+
+- `obfp` перенесён на переписанный WireGuard: `bind.obf` отключает зануление байт 1..3 заголовка при
+  приёме; `wrapObfBind` оборачивает bind перед `device.NewDevice` и у клиента, и у инбаунда;
+  `DeviceConfig.obfp = 100` (proto + перегенерированный `config.pb.go`), `WireGuardConfig.obfp`
+  (`"obfp"` рядом с `"reserved"` не используется). Проверено на стенде: OBF-точка через `wgob`,
+  два `obfp` в инбаундах xray, негативный контроль без `obfp` — как раньше.
+- `go.mod`/`go.sum`: версии `hitwave` плюс `cbor v2.9.0`, `wgobfgo`, `wgobfparams` и `replace` на
+  `../wgob*`.
+
+### Исправлено
+
+- `app/observatory/burst/healthping.go`: отмена контекста из `ca4b156b` оставлена, и `StartScheduler`
+  теперь берёт **новый** `context.WithCancel` от родителя, сохранённого в `NewHealthPing`: после
+  `StopScheduler` (пауза через `SetObservatoryRunning(false)`) прежний контекст мёртв, и возобновлённый
+  планировщик и `CheckObservatory` не делали бы ни одной пробы. Проверено харнессом: после
+  `SetObservatoryRunning(true)` `CheckObservatory("r-01")` даёт `alive=true`.
+- Наши `probeBatch`/`lazy`, потоковый `PutResult` и маркеры пробы в логе перенесены на новый
+  `doCheck(ctx, …)` (останов таймеров по `ctx.Done()`), тесты `healthping_test.go` сохранены.
+
 ## 2026-12-29 — `task/DEV-23`
 
 ### Исправлено
