@@ -47,6 +47,12 @@ XTLS/Xray-core не перечисляется — она в `git log` до `v26
   ассоциацию). Новый `association_test.go` проверяет ассоциацию на апстримном relay: живёт, пока
   открыта управляющая TCP-связь, и заканчивается с её закрытием или с концом outbound-линка —
   `e2a1b90e`.
+- `check-proto` в CI форка (сравнивает первые 4 строки каждого `*.pb.go` с `core/config.pb.go`:
+  `protoc-gen-go v1.36.11`, `protoc v6.33.5`) падал на наших перегенерированных файлах:
+  `proxy/wireguard/config.pb.go` был перегенерирован `protoc-gen-go v1.36.12` и локальным
+  `protoc 3.9.1`, `app/observatory/burst/config.pb.go` нёс `protoc 3.9.1` ещё из `task/DEV-23`. Оба
+  перегенерированы `protoc 33.5` + `protoc-gen-go v1.36.11` (тело файлов байт-в-байт то же, меняется
+  только заголовок) — `ebf85fd2`.
 
 ## 2026-12-29 — `task/DEV-23`
 
