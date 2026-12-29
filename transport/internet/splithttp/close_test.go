@@ -3,6 +3,8 @@ package splithttp
 import (
 	"errors"
 	"io"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -53,14 +55,57 @@ func TestSplitConnCloseReportsTheReaderError(t *testing.T) {
 	writerErr := errors.New("writer")
 	readerErr := errors.New("reader")
 
-	conn := splitConn{writer: &countingCloser{err: writerErr}, reader: &countingCloser{err: readerErr}}
+	// writer closed cleanly, reader failed: the reader error comes back (upstream returned the
+	// writer's error here, which is nil, so the failure disappeared)
+	conn := splitConn{writer: &countingCloser{}, reader: &countingCloser{err: readerErr}}
+	if err := conn.Close(); !errors.Is(err, readerErr) {
+		t.Errorf("Close returned %v, want the reader error", err)
+	}
+
+	// both failed: the reader's error is what is reported, and the writer's is kept as well
+	conn = splitConn{writer: &countingCloser{err: writerErr}, reader: &countingCloser{err: readerErr}}
+	err := conn.Close()
+	if !errors.Is(err, readerErr) {
+		t.Errorf("Close returned %v, want the reader error", err)
+	}
+	if !errors.Is(err, writerErr) {
+		t.Errorf("Close returned %v, want the writer error kept too", err)
+	}
+
+	// only the writer failed
+	conn = splitConn{writer: &countingCloser{err: writerErr}, reader: &countingCloser{}}
 	if err := conn.Close(); !errors.Is(err, writerErr) {
 		t.Errorf("Close returned %v, want the writer error", err)
 	}
+}
 
-	conn = splitConn{writer: &countingCloser{}, reader: &countingCloser{err: readerErr}}
-	if err := conn.Close(); !errors.Is(err, readerErr) {
-		t.Errorf("Close returned %v, want the reader error", err)
+// splitConn is used as a net.Conn, whose Close may be called from several goroutines at once.
+func TestSplitConnCloseIsSafeForConcurrentCallers(t *testing.T) {
+	downloadReader, downloadWriter := io.Pipe()
+	uploadReader, uploadWriter := io.Pipe()
+	defer downloadWriter.Close()
+	defer uploadReader.Close()
+
+	var onClose atomic.Int32
+	conn := splitConn{
+		writer:  uploadWriter,
+		reader:  downloadReader,
+		onClose: func() { onClose.Add(1) },
+	}
+
+	const callers = 4
+	var wg sync.WaitGroup
+	wg.Add(callers)
+	for i := 0; i < callers; i++ {
+		go func() {
+			defer wg.Done()
+			_ = conn.Close()
+		}()
+	}
+	wg.Wait()
+
+	if got := onClose.Load(); got != callers {
+		t.Errorf("onClose called %d times for %d concurrent Close calls, want %d", got, callers, callers)
 	}
 }
 
